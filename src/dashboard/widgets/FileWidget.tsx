@@ -47,21 +47,6 @@ interface MemoRange {
 
 const VIEW_POSITION_SAVE_DELAY_MS = 350;
 
-function pdfPagePosition(target: HTMLElement): FileViewPosition["pdfPage"] {
-  const pages = Array.from(target.querySelectorAll<HTMLElement>("[data-pdf-page]"));
-  if (!pages.length) return undefined;
-  const top = target.scrollTop + 8;
-  let page = pages[0];
-  for (const candidate of pages) {
-    if (candidate.offsetTop > top) break;
-    page = candidate;
-  }
-  return {
-    page: Number(page.dataset.pdfPage) || 1,
-    offset: Math.max(0, Math.min(1, (top - page.offsetTop) / Math.max(1, page.offsetHeight))),
-  };
-}
-
 function nodePath(root: Node, node: Node): number[] | null {
   const path: number[] = [];
   let current: Node | null = node;
@@ -125,10 +110,6 @@ function contentPosition(root: Element, target: HTMLElement): FileViewPosition["
 }
 
 function restoredFileScrollTop(position: FileViewPosition, target: HTMLElement, contentRoot?: Element | null): number {
-  if (position.pdfPage) {
-    const page = target.querySelector<HTMLElement>(`[data-pdf-page="${position.pdfPage.page}"]`);
-    if (page) return Math.max(0, page.offsetTop - 8 + page.offsetHeight * position.pdfPage.offset);
-  }
   if (position.contentAnchor && contentRoot) {
     const node = nodeAtPath(contentRoot, position.contentAnchor.path);
     if (node?.nodeType === Node.TEXT_NODE) {
@@ -1027,6 +1008,8 @@ export default function FileWidget({
   const [memos, setMemos] = useState<DocumentMemo[] | null>(null);
   const [frameLoadTick, setFrameLoadTick] = useState(0);
   const [markdownRenderTick, setMarkdownRenderTick] = useState(0);
+  const [pdfReadyTick, setPdfReadyTick] = useState(0);
+  const handlePdfReady = useCallback(() => setPdfReadyTick(value => value + 1), []);
   const [pdfRenderTick, setPdfRenderTick] = useState(0);
   const [selectedQuote, setSelectedQuote] = useState("");
   const [selectedAnchor, setSelectedAnchor] = useState<QuoteAnchorData | undefined>(undefined);
@@ -1080,7 +1063,7 @@ export default function FileWidget({
       : kind === "html" || kind === "epub"
       ? frameRef.current?.contentDocument?.scrollingElement as HTMLElement | null
       : contentRef.current?.querySelector<HTMLElement>(".dashboard-hub-db-markdown") ?? null;
-    if (!target) return;
+    if (!target || (kind === "pdf" && !pdfViewerRef.current?.getPosition())) return;
     const contentRoot: Element | null = kind === "html" || kind === "epub"
       ? frameRef.current?.contentDocument?.body ?? null
       : kind === "markdown" ? markdownRef.current : null;
@@ -1105,7 +1088,7 @@ export default function FileWidget({
         key: viewPositionKey,
         top,
         ratio: max > 0 ? Math.min(1, top / max) : 0,
-        ...(kind === "pdf" ? { pdfPage: pdfPagePosition(target) } : {}),
+        ...(kind === "pdf" ? { pdfPage: pdfViewerRef.current?.getPosition() } : {}),
         ...(contentRoot ? { contentAnchor: contentPosition(contentRoot, target) } : {}),
       };
       currentContentAnchor = contentRoot ? contentPosition(contentRoot, target) : undefined;
@@ -1118,7 +1101,10 @@ export default function FileWidget({
     scrollSource.addEventListener("scroll", onScroll, { passive: true });
 
     const timers: number[] = [];
-    if (stored) {
+    if (stored && kind === "pdf") {
+      target.scrollTop = (stored.pdfPage && pdfViewerRef.current?.scrollTopFor(stored.pdfPage))
+        ?? restoredFileScrollTop(stored, target);
+    } else if (stored) {
       currentContentAnchor = stored.contentAnchor;
       for (const delay of [0, 100, 400, 1000, 2500]) {
         timers.push(window.setTimeout(() => {
@@ -1152,7 +1138,7 @@ export default function FileWidget({
       window.cancelAnimationFrame(resizeFrame);
       resizeObserver?.disconnect();
     };
-  }, [content, epubHtml, frameLoadTick, kind, loading, path, persistPendingViewPosition, viewPositionKey, viewPositionStorageKey]);
+  }, [content, epubHtml, frameLoadTick, kind, loading, path, pdfReadyTick, persistPendingViewPosition, viewPositionKey, viewPositionStorageKey]);
 
   useEffect(() => {
     if (!app || !file || !isReadableText) {
@@ -1388,11 +1374,12 @@ export default function FileWidget({
         if (!anchor?.anchor || candidate.root.nodeType !== Node.ELEMENT_NODE) return candidate.root;
         const rootEl = candidate.root as Element;
         const page = anchor.anchor.match(/^page=(\d+)$/);
-        if (page) return rootEl.querySelector(`[data-pdf-page="${page[1]}"], [data-page-number="${page[1]}"]`) ?? rootEl;
+        if (page) return rootEl.querySelector(`[data-pdf-page="${page[1]}"], [data-page-number="${page[1]}"]`);
         const spine = anchor.anchor.match(/^spine=(\d+)$/);
         if (spine) return rootEl.querySelector(`#epub-chapter-${Number(spine[1]) + 1}`) ?? rootEl;
         return rootEl;
       })();
+      if (!root) continue;
       const match = findQuoteMatch(root, quote, anchor?.quotePrefix, anchor?.quoteSuffix);
       if (match) return { range: match.range, win: candidate.win };
     }
@@ -1519,17 +1506,17 @@ export default function FileWidget({
     if (frameWin) setCustomHighlights(frameWin, name, []);
   }, [htmlScriptsEnabled]);
 
-  const jumpToQuote = useCallback((quote: string, anchor?: QuoteAnchorData, retryPdf = true) => {
+  const jumpToQuote = useCallback(async (quote: string, anchor?: QuoteAnchorData) => {
     const needle = quote.trim();
     if (!needle) return;
-    const found = findQuoteRange(needle, anchor);
-    if (!found) {
-      if (kind === "pdf" && retryPdf) {
-        pdfViewerRef.current?.renderAllPages();
-        window.setTimeout(() => jumpToQuote(needle, anchor, false), 250);
+    let found = findQuoteRange(needle, anchor);
+    if (!found && kind === "pdf") {
+      const page = anchor?.anchor?.match(/^page=(\d+)$/);
+      if (await pdfViewerRef.current?.prepareQuote(needle, page ? Number(page[1]) : undefined)) {
+        found = findQuoteRange(needle, anchor);
       }
-      return;
     }
+    if (!found) return;
     found.win.focus();
     const selection = found.win.getSelection();
     selection?.removeAllRanges();
@@ -1640,6 +1627,7 @@ export default function FileWidget({
           file={file}
           onSelectionContextMenu={openSelectionMenu}
           onRenderTick={handlePdfRenderTick}
+          onReady={handlePdfReady}
         />
       );
     }

@@ -1,6 +1,5 @@
 import {
   forwardRef,
-  useCallback,
   useEffect,
   useImperativeHandle,
   useRef,
@@ -8,6 +7,8 @@ import {
   type MouseEvent,
 } from "react";
 import { loadPdfJs, TFile } from "obsidian";
+import { openPdfRangeSource, PDF_CHUNK_SIZE, type PdfRangeTransportConstructor } from "./pdfRangeSource";
+import { PdfPageLayout } from "./pdfPageLayout";
 import type { WidgetContext } from "../types";
 
 export interface PdfQuoteAnchor {
@@ -22,9 +23,16 @@ export interface PdfSelectionRoot {
 }
 
 export interface PdfFileViewerHandle {
-  renderAllPages: () => void;
+  prepareQuote: (quote: string, page?: number) => Promise<boolean>;
+  getPosition: () => PdfPosition | undefined;
+  scrollTopFor: (position: PdfPosition) => number | undefined;
   getScrollContainer: () => HTMLElement | null;
   getSelectionRoots: () => PdfSelectionRoot[];
+}
+
+interface PdfPosition {
+  page: number;
+  offset: number;
 }
 
 interface PdfPageSlot {
@@ -32,8 +40,10 @@ interface PdfPageSlot {
   wrapper: HTMLDivElement;
   canvas: HTMLCanvasElement;
   textLayer: HTMLDivElement;
-  scale: number;
-  rendering: boolean;
+  started: boolean;
+  ready: Promise<void>;
+  finish: () => void;
+  renderTask?: PdfRenderTask;
   textTask?: { cancel?: () => void };
 }
 
@@ -44,13 +54,15 @@ interface PdfViewport {
 }
 
 interface PdfRenderTask {
+  cancel: () => void;
   promise: Promise<void>;
 }
 
 interface PdfPageProxy {
+  cleanup: () => void;
   getViewport: (options: { scale: number }) => PdfViewport;
   streamTextContent: (options: { includeMarkedContent: boolean }) => unknown;
-  getTextContent: (options: { includeMarkedContent: boolean }) => Promise<unknown>;
+  getTextContent: (options: { includeMarkedContent: boolean }) => Promise<{ items: Array<{ str?: string }> }>;
   render: (options: {
     canvas: HTMLCanvasElement;
     canvasContext: CanvasRenderingContext2D;
@@ -80,7 +92,18 @@ interface PdfLegacyTextLayerTask {
 }
 
 interface PdfJsApi {
-  getDocument: (options: { data: Uint8Array }) => PdfLoadingTask;
+  PDFDataRangeTransport?: PdfRangeTransportConstructor;
+  getDocument: (options: {
+    url?: string;
+    range?: InstanceType<PdfRangeTransportConstructor>;
+    data?: Uint8Array;
+    disableAutoFetch?: boolean;
+    disableStream?: boolean;
+    rangeChunkSize?: number;
+    cMapUrl: string;
+    cMapPacked: boolean;
+    standardFontDataUrl: string;
+  }) => PdfLoadingTask;
   TextLayer?: new (options: {
     textContentSource: unknown;
     container: HTMLDivElement;
@@ -132,197 +155,320 @@ function selectionFrom(root: Node, win: Window): { text: string; anchor?: PdfQuo
   };
 }
 
+async function renderTextLayer(
+  pdfjs: PdfJsApi,
+  slot: PdfPageSlot,
+  page: PdfPageProxy,
+  viewport: PdfViewport,
+) {
+  slot.textTask?.cancel?.();
+  slot.textLayer.replaceChildren();
+  slot.textLayer.style.setProperty("--scale-factor", String(viewport.scale));
+  slot.textLayer.style.setProperty("--total-scale-factor", String(viewport.scale));
+
+  const TextLayer = pdfjs.TextLayer;
+  if (TextLayer) {
+    const task = new TextLayer({
+      textContentSource: page.streamTextContent({ includeMarkedContent: true }),
+      container: slot.textLayer,
+      viewport,
+    });
+    slot.textTask = task;
+    await task.render();
+    return;
+  }
+
+  const legacyRender = pdfjs.renderTextLayer;
+  if (!legacyRender) throw new Error("PDF.js text-layer API is unavailable");
+  const task = legacyRender({
+    textContentSource: await page.getTextContent({ includeMarkedContent: true }),
+    container: slot.textLayer,
+    viewport,
+  });
+  slot.textTask = task;
+  if (task.promise) await task.promise;
+}
+// The pages container has 12px padding. FileWidget saves a point 8px below its top.
+const PDF_PADDING = 12;
+
+function readingPosition(layout: PdfPageLayout, scrollTop: number): PdfPosition {
+  const y = scrollTop + 8 - PDF_PADDING;
+  const page = layout.pageAt(y);
+  return { page, offset: Math.max(0, Math.min(1, (y - layout.top(page)) / (layout.height(page) || 1))) };
+}
+
+function scrollTopFor(layout: PdfPageLayout, position: PdfPosition): number {
+  return Math.max(0, layout.top(position.page) + layout.height(position.page) * position.offset + PDF_PADDING - 8);
+}
+
 const PdfFileViewer = forwardRef<PdfFileViewerHandle, {
   ctx: WidgetContext;
   file: TFile;
   onSelectionContextMenu: (text: string, x: number, y: number, anchor?: PdfQuoteAnchor) => void;
   onRenderTick?: () => void;
-}>(function PdfFileViewer({ ctx, file, onSelectionContextMenu, onRenderTick }, ref) {
+  onReady?: () => void;
+}>(function PdfFileViewer({ ctx, file, onSelectionContextMenu, onRenderTick, onReady }, ref) {
   const hostRef = useRef<HTMLDivElement>(null);
-  const pagesRef = useRef(new Map<number, PdfPageSlot>());
-  const generationRef = useRef(0);
-  const renderPageRef = useRef<(page: number) => Promise<void>>(() => Promise.resolve());
+  const layoutRef = useRef<PdfPageLayout | null>(null);
+  const prepareQuoteRef = useRef<PdfFileViewerHandle["prepareQuote"] | null>(null);
   const [error, setError] = useState("");
-
-  const getScale = useCallback((page: PdfPageProxy) => {
-    const host = hostRef.current;
-    const width = page.getViewport({ scale: 1 }).width || 1;
-    return Math.max(0.2, ((host?.clientWidth ?? width) - 24) / width);
-  }, []);
-
-  const renderTextLayer = useCallback(async (
-    pdfjs: PdfJsApi,
-    slot: PdfPageSlot,
-    page: PdfPageProxy,
-    viewport: PdfViewport,
-  ) => {
-    slot.textTask?.cancel?.();
-    slot.textLayer.replaceChildren();
-    slot.textLayer.style.setProperty("--scale-factor", String(viewport.scale));
-    slot.textLayer.style.setProperty("--total-scale-factor", String(viewport.scale));
-
-    const TextLayer = pdfjs.TextLayer;
-    if (TextLayer) {
-      const task = new TextLayer({
-        textContentSource: page.streamTextContent({ includeMarkedContent: true }),
-        container: slot.textLayer,
-        viewport,
-      });
-      slot.textTask = task;
-      await task.render();
-      return;
-    }
-
-    const legacyRender = pdfjs.renderTextLayer;
-    if (!legacyRender) throw new Error("PDF.js text-layer API is unavailable");
-    const task = legacyRender({
-      textContentSource: await page.getTextContent({ includeMarkedContent: true }),
-      container: slot.textLayer,
-      viewport,
-    });
-    slot.textTask = task;
-    if (task.promise) await task.promise;
-  }, []);
+  const [binaryFallbackFile, setBinaryFallbackFile] = useState<TFile | null>(null);
 
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
-    const generation = ++generationRef.current;
-    let observer: IntersectionObserver | null = null;
-    let resizeObserver: ResizeObserver | null = null;
-    let loadingTask: PdfLoadingTask | null = null;
-    let resizeTimer = 0;
+    let disposed = false;
+    const controller = new AbortController();
+    let frame = 0;
+    let loadingTask: PdfLoadingTask | undefined;
+    let resizeObserver: ResizeObserver | undefined;
+    const slots = new Map<number, PdfPageSlot>();
+    const track = host.createDiv({ cls: "dashboard-hub-db-pdf-track" });
     setError("");
-    host.replaceChildren();
-    pagesRef.current.clear();
+
+    function release(number: number, slot: PdfPageSlot) {
+      slots.delete(number);
+      slot.renderTask?.cancel();
+      slot.textTask?.cancel?.();
+      slot.finish();
+      slot.wrapper.remove();
+      slot.canvas.width = slot.canvas.height = 0;
+      slot.page?.cleanup();
+    }
+
+    let updateWindow: (() => void) | undefined;
+    const scheduleUpdate = () => {
+      if (frame || disposed) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        updateWindow?.();
+      });
+    };
 
     void (async () => {
       try {
-        const [pdfjs, buffer] = await Promise.all([
-          loadTypedPdfJs(),
-          ctx.app.vault.readBinary(file),
-        ]);
-        if (generation !== generationRef.current) return;
-        loadingTask = pdfjs.getDocument({ data: new Uint8Array(buffer) });
-        const pdf = await loadingTask.promise;
-        if (generation !== generationRef.current) return;
-
+        const pdfjs = await loadTypedPdfJs();
+        if (disposed) return;
+        const resources = {
+          cMapUrl: "/lib/pdfjs/cmaps/",
+          cMapPacked: true,
+          standardFontDataUrl: "/lib/pdfjs/standard_fonts/",
+        };
+        let pdf: PdfDocumentProxy;
+        if (binaryFallbackFile === file) {
+          const data = await ctx.app.vault.readBinary(file);
+          if (disposed) return;
+          loadingTask = pdfjs.getDocument({ ...resources, data: new Uint8Array(data) });
+          pdf = await loadingTask.promise;
+        } else {
+          // A vault adapter can reject resource URLs or fail a later range read.
+          // Restart from the vault API in either case, including after the first render.
+          const retryFromVault = () => {
+            if (!disposed) setBinaryFallbackFile(file);
+          };
+          try {
+            const url = ctx.app.vault.getResourcePath(file);
+            let range;
+            if (file.stat.size > 2 * PDF_CHUNK_SIZE && !/^https?:/i.test(url) && pdfjs.PDFDataRangeTransport) {
+              range = await openPdfRangeSource(url, pdfjs.PDFDataRangeTransport, controller.signal, retryFromVault);
+              if (disposed) return;
+            }
+            loadingTask = pdfjs.getDocument({
+              ...resources,
+              ...(range ? { range } : { url }),
+              disableAutoFetch: true,
+              disableStream: true,
+              rangeChunkSize: PDF_CHUNK_SIZE,
+            });
+            pdf = await loadingTask.promise;
+          } catch {
+            retryFromVault();
+            return;
+          }
+        }
+        if (disposed) return;
         const firstPage = await pdf.getPage(1);
-        if (generation !== generationRef.current) return;
-        const scale = getScale(firstPage);
-        const viewport = firstPage.getViewport({ scale });
-        for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
-          const wrapper = host.createDiv({
-            cls: "dashboard-hub-db-pdf-page",
-            attr: { "data-pdf-page": String(pageNumber) },
-          });
-          wrapper.setCssProps({
-            width: `${Math.floor(viewport.width)}px`,
-            height: `${Math.floor(viewport.height)}px`,
-          });
-          const canvas = wrapper.createEl("canvas");
-          const textLayer = wrapper.createDiv({ cls: "dashboard-hub-db-pdf-text-layer" });
-          pagesRef.current.set(pageNumber, {
-            page: pageNumber === 1 ? firstPage : null,
-            wrapper,
-            canvas,
-            textLayer,
-            scale: 0,
-            rendering: false,
-          });
+        if (disposed) return;
+        const firstSize = firstPage.getViewport({ scale: 1 });
+        const layout = new PdfPageLayout(pdf.numPages, firstSize.height / firstSize.width, track.clientWidth);
+
+
+        function positionPages() {
+          track.style.height = `${layout.top(layout.count + 1)}px`;
+          for (const [number, slot] of slots) {
+            slot.wrapper.style.top = `${layout.top(number)}px`;
+            slot.wrapper.style.height = `${layout.height(number)}px`;
+          }
         }
 
-        const renderPage = async (pageNumber: number) => {
-          const slot = pagesRef.current.get(pageNumber);
-          if (!slot || slot.rendering || generation !== generationRef.current) return;
-          slot.rendering = true;
-          try {
-            const page = slot.page ?? await pdf.getPage(pageNumber);
-            if (generation !== generationRef.current) return;
-            slot.page = page;
-            const scale = getScale(page);
-            if (Math.abs(slot.scale - scale) < 0.001 && slot.textLayer.childElementCount) return;
-            const viewport = page.getViewport({ scale });
-            const dpr = Math.min(3, window.devicePixelRatio || 1);
-            slot.wrapper.setCssProps({
-              width: `${Math.floor(viewport.width)}px`,
-              height: `${Math.floor(viewport.height)}px`,
+        const draw = async (number: number, slot: PdfPageSlot) => {
+          const page = await pdf.getPage(number);
+          if (slots.get(number) !== slot) return;
+          slot.page = page;
+          const size = page.getViewport({ scale: 1 });
+          const position = readingPosition(layout, host.scrollTop);
+          if (layout.measure(number, size.height / size.width)) {
+            positionPages();
+            host.scrollTop = scrollTopFor(layout, position);
+            scheduleUpdate();
+          }
+          const viewport = page.getViewport({ scale: layout.width / size.width });
+          // Bound the bitmap even on high-DPI displays and unusually tall pages.
+          const dpr = Math.min(window.devicePixelRatio || 1, 3,
+            Math.sqrt(4_194_304 / (viewport.width * viewport.height)),
+            8192 / Math.max(viewport.width, viewport.height));
+          slot.canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
+          slot.canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
+          const context = slot.canvas.getContext("2d");
+          if (!context) return;
+          slot.renderTask = page.render({
+            canvas: slot.canvas,
+            canvasContext: context,
+            viewport,
+            transform: dpr === 1 ? undefined : [dpr, 0, 0, dpr, 0, 0],
+          });
+          await slot.renderTask.promise;
+          if (slots.get(number) !== slot) return;
+          await renderTextLayer(pdfjs, slot, page, viewport);
+          if (slots.get(number) === slot) onRenderTick?.();
+        };
+
+        // Render one page at a time and reprioritize after every scroll.
+        let drawing = false;
+        const drain = async () => {
+          if (drawing) return;
+          drawing = true;
+          while (!disposed) {
+            const current = layout.pageAt(host.scrollTop - PDF_PADDING);
+            const next = Array.from(slots).filter(([, slot]) => !slot.started)
+              .sort(([a], [b]) => Math.abs(a - current) - Math.abs(b - current))[0];
+            if (!next) break;
+            const [number, slot] = next;
+            slot.started = true;
+            try {
+              await draw(number, slot);
+            } catch (error) {
+              if (slots.get(number) === slot) console.warn("Could not render PDF page.", error);
+            } finally {
+              slot.finish();
+            }
+          }
+          drawing = false;
+        };
+
+        updateWindow = () => {
+          const width = track.clientWidth;
+          if (!width || !host.clientHeight) return;
+          if (width !== layout.width) {
+            const position = readingPosition(layout, host.scrollTop);
+            slots.forEach((slot, number) => release(number, slot));
+            layout.width = width;
+            positionPages();
+            host.scrollTop = scrollTopFor(layout, position);
+          }
+          const y = host.scrollTop - PDF_PADDING;
+          const first = Math.max(1, layout.pageAt(y) - 1);
+          const last = Math.min(layout.count, layout.pageAt(y + host.clientHeight) + 1);
+          for (const [number, slot] of slots) {
+            if (number < first || number > last) release(number, slot);
+          }
+          for (let number = first; number <= last; number++) {
+            if (slots.has(number)) continue;
+            const wrapper = track.createDiv({
+              cls: "dashboard-hub-db-pdf-page",
+              attr: { "data-pdf-page": String(number) },
             });
-            slot.canvas.width = Math.floor(viewport.width * dpr);
-            slot.canvas.height = Math.floor(viewport.height * dpr);
-            slot.canvas.setCssProps({
-              width: `${Math.floor(viewport.width)}px`,
-              height: `${Math.floor(viewport.height)}px`,
+            // Preserve document order for selections spanning adjacent pages.
+            for (const sibling of Array.from(track.children)) {
+              if (Number((sibling as HTMLElement).dataset.pdfPage) > number) {
+                track.insertBefore(wrapper, sibling);
+                break;
+              }
+            }
+            wrapper.style.top = `${layout.top(number)}px`;
+            wrapper.style.height = `${layout.height(number)}px`;
+            let finish!: () => void;
+            const ready = new Promise<void>(resolve => { finish = resolve; });
+            slots.set(number, {
+              wrapper,
+              canvas: wrapper.createEl("canvas"),
+              textLayer: wrapper.createDiv({ cls: "dashboard-hub-db-pdf-text-layer" }),
+              started: false,
+              ready,
+              finish,
+              page: null,
             });
-            const context = slot.canvas.getContext("2d");
-            if (!context) return;
-            await page.render({
-              canvas: slot.canvas,
-              canvasContext: context,
-              viewport,
-              transform: dpr === 1 ? undefined : [dpr, 0, 0, dpr, 0, 0],
-            }).promise;
-            if (generation !== generationRef.current) return;
-            await renderTextLayer(pdfjs, slot, page, viewport);
-            slot.scale = scale;
-            onRenderTick?.();
-          } catch (renderError) {
-            if (generation === generationRef.current) console.warn("Could not render PDF page.", renderError);
-          } finally {
-            slot.rendering = false;
+          }
+          void drain();
+          if (!layoutRef.current) {
+            layoutRef.current = layout;
+            onReady?.();
           }
         };
-        renderPageRef.current = renderPage;
 
-        observer = new IntersectionObserver((entries) => {
-          for (const entry of entries) {
-            if (!entry.isIntersecting) continue;
-            const page = Number((entry.target as HTMLElement).dataset.pdfPage);
-            if (page) void renderPage(page);
-          }
-        }, { root: host, rootMargin: "150% 0px" });
-        pagesRef.current.forEach((slot) => observer?.observe(slot.wrapper));
-
-        // Do not wait for IntersectionObserver's next frame: make the first
-        // pages selectable as soon as the document structure is ready.
-        await Promise.all([1, 2].filter((page) => page <= pdf.numPages).map(renderPage));
-
-        resizeObserver = new ResizeObserver(() => {
-          window.clearTimeout(resizeTimer);
-          resizeTimer = window.setTimeout(() => {
-            pagesRef.current.forEach((slot, page) => {
-              const rect = slot.wrapper.getBoundingClientRect();
-              const hostRect = host.getBoundingClientRect();
-              if (rect.bottom >= hostRect.top - host.clientHeight && rect.top <= hostRect.bottom + host.clientHeight) {
-                slot.scale = 0;
-                void renderPage(page);
+        let navigation = 0;
+        prepareQuoteRef.current = async (quote, number) => {
+          const request = ++navigation;
+          try {
+            if (number === undefined) {
+              // Older memos may have no page anchor. Search text one page at a time.
+              const needle = quote.replace(/\s/g, "");
+              for (let i = 1; i <= pdf.numPages; i++) {
+                if (disposed || request !== navigation) return false;
+                const page = await pdf.getPage(i);
+                if (disposed || request !== navigation) return false;
+                const content = await page.getTextContent({ includeMarkedContent: false });
+                if (!slots.has(i)) page.cleanup();
+                if (content.items.map(item => item.str ?? "").join("").replace(/\s/g, "").includes(needle)) {
+                  number = i;
+                  break;
+                }
               }
-            });
-          }, 120);
-        });
+            }
+            if (disposed || request !== navigation || !number || number > pdf.numPages) return false;
+            host.scrollTop = PDF_PADDING + layout.top(number);
+            updateWindow?.();
+            await slots.get(number)?.ready;
+            return !disposed && request === navigation && slots.has(number);
+          } catch (error) {
+            if (!disposed) console.warn("Could not navigate to PDF quote.", error);
+            return false;
+          }
+        };
+
+        positionPages();
+        updateWindow();
+        host.addEventListener("scroll", scheduleUpdate, { passive: true });
+        resizeObserver = new ResizeObserver(scheduleUpdate);
         resizeObserver.observe(host);
-      } catch (loadError) {
-        console.error("Could not load PDF.", loadError);
-        if (generation === generationRef.current) setError("Could not display PDF");
+      } catch (error) {
+        if (!disposed) {
+          console.error("Could not load PDF.", error);
+          setError("Could not display PDF");
+        }
       }
     })();
 
     return () => {
-      generationRef.current += 1;
-      window.clearTimeout(resizeTimer);
-      observer?.disconnect();
+      disposed = true;
+      controller.abort();
+      layoutRef.current = null;
+      prepareQuoteRef.current = null;
+      host.removeEventListener("scroll", scheduleUpdate);
+      window.cancelAnimationFrame(frame);
       resizeObserver?.disconnect();
-      pagesRef.current.forEach((slot) => slot.textTask?.cancel?.());
-      pagesRef.current.clear();
+      slots.forEach((slot, number) => release(number, slot));
       if (loadingTask) void loadingTask.destroy();
-      host.replaceChildren();
+      track.remove();
     };
-  }, [ctx.app, file, getScale, onRenderTick, renderTextLayer]);
+  }, [binaryFallbackFile, ctx.app, file, onRenderTick, onReady]);
 
   useImperativeHandle(ref, () => ({
-    renderAllPages: () => {
-      pagesRef.current.forEach((_slot, page) => void renderPageRef.current(page));
-    },
+    prepareQuote: (quote, page) => prepareQuoteRef.current?.(quote, page) ?? Promise.resolve(false),
+    getPosition: () => layoutRef.current && hostRef.current
+      ? readingPosition(layoutRef.current, hostRef.current.scrollTop) : undefined,
+    scrollTopFor: (position) => layoutRef.current && position.page <= layoutRef.current.count
+      ? scrollTopFor(layoutRef.current, position) : undefined,
     getScrollContainer: () => hostRef.current,
     getSelectionRoots: () => hostRef.current
       ? [{ root: hostRef.current, win: hostRef.current.ownerDocument.defaultView ?? window }]
