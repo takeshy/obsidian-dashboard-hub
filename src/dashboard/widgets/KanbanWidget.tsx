@@ -17,11 +17,16 @@ import {
 } from "./KanbanAttachmentModal";
 import { parseKanbanFile, type KanbanBoardDefinition } from "../kanbanFile";
 import {
-  isCompletionColumn,
+  isBoardCompletion,
+  editTaskNote,
+  taskProperties,
+  contentWithoutFrontmatter,
   parseKanbanTaskBody,
   serializeKanbanTaskBody,
   type KanbanAttachment,
 } from "../kanbanTask";
+import { saveWithTaskAttachments, sanitizeFileName } from "../kanbanAttachments";
+import { EditConflict } from "../editConflict";
 import { KANBAN_AI_SOURCE, parseKanbanAiTasks } from "../kanbanAi";
 import { appendTimelineEntry } from "../timelineEvents";
 import { AiGenerationModal } from "src/ui/AiGenerationModal";
@@ -48,6 +53,8 @@ interface KanbanConfig {
   dueProperty?: string;
   startedProperty?: string;
   completedProperty?: string;
+  /** Absent for automatic detection, empty to disable. */
+  completionColumn?: string;
   columns?: KanbanColumn[];
   showUnspecified?: boolean;
   /** Frontmatter property names shown on each card below the title. */
@@ -94,15 +101,6 @@ function formatFieldValue(value: unknown): string {
     return value.map((v) => formatScalar(v)).filter((s) => s.length > 0).join(", ");
   }
   return formatScalar(value);
-}
-
-function contentWithoutFrontmatter(content: string): string {
-  return content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
-}
-
-function replaceBodyPreservingFrontmatter(content: string, body: string): string {
-  const frontmatter = content.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/)?.[0] ?? "";
-  return `${frontmatter}${body}`;
 }
 
 function cardFieldValue(
@@ -157,16 +155,6 @@ const UNSPECIFIED = "__unspecified__";
 
 function normTag(tag: string): string {
   return tag.replace(/^#/, "").trim().toLowerCase();
-}
-
-// Strip characters that are illegal in vault file names so a typed card title
-// can be used as the note's file name.
-function sanitizeFileName(name: string): string {
-  return name
-    .replace(/[\\/:*?"<>|#^[\]]/g, "")
-    .replace(/\s+/g, " ")
-    .replace(/^\.+/, "")
-    .trim();
 }
 
 function getFileTags(app: App, file: TFile): string[] {
@@ -580,18 +568,12 @@ export default function KanbanWidget({
                 } else {
                   frontmatter[statusProp] = found;
                 }
-                const completionIndex = uniqueColumns.findIndex((column) => column.value === found);
-                const isCompleted = completionIndex >= 0 && isCompletionColumn(
-                  found,
-                  uniqueColumns[completionIndex].label,
-                  completionIndex,
-                  uniqueColumns.length,
-                );
+                const isCompleted = isBoardCompletion(uniqueColumns, found, def.completionColumn);
                 if (isCompleted) {
                   if (!frontmatter[startedProp]) frontmatter[startedProp] = localIsoDate();
                   frontmatter[completedProp] = localIsoDate();
                 } else {
-                  delete frontmatter[completedProp];
+                  if (def.completionColumn !== "") delete frontmatter[completedProp];
                   if (found !== uniqueColumns[0]?.value && !frontmatter[startedProp]) {
                     frontmatter[startedProp] = localIsoDate();
                   }
@@ -647,31 +629,8 @@ export default function KanbanWidget({
       activeWindow.addEventListener("pointermove", onMove);
       activeWindow.addEventListener("pointerup", onUp);
     },
-    [ctx, statusProp, titleProp, dueProp, startedProp, completedProp, columnForCard, flashLanded, hitTestDrop, persistCardOrder, reorderCard, uniqueColumns, kanbanName, openEditCard],
+    [ctx, statusProp, titleProp, dueProp, startedProp, completedProp, def.completionColumn, columnForCard, flashLanded, hitTestDrop, persistCardOrder, reorderCard, uniqueColumns, kanbanName, openEditCard],
   );
-
-  const storeAttachments = useCallback(async (notePath: string, files: File[]) => {
-    if (!ctx || files.length === 0) return [];
-    const slash = notePath.lastIndexOf("/");
-    const noteFolder = slash >= 0 ? notePath.slice(0, slash) : "";
-    const noteName = notePath.slice(slash + 1).replace(/\.md$/i, "");
-    const attachmentFolder = [noteFolder, "Attachments", sanitizeFileName(noteName)].filter(Boolean).join("/");
-    await ensureVaultFolder(ctx.app.vault, attachmentFolder);
-    const stored = [];
-    for (const source of files) {
-      const rawName = source.name.replace(/[\\/:*?"<>|#[\]]/g, "-").trim() || "attachment";
-      const dot = rawName.lastIndexOf(".");
-      const stem = dot > 0 ? rawName.slice(0, dot) : rawName;
-      const extension = dot > 0 ? rawName.slice(dot) : "";
-      let target = `${attachmentFolder}/${rawName}`;
-      for (let index = 2; ctx.app.vault.getAbstractFileByPath(target); index += 1) {
-        target = `${attachmentFolder}/${stem} ${index}${extension}`;
-      }
-      await ctx.app.vault.createBinary(target, await source.arrayBuffer());
-      stored.push({ path: target, label: source.name });
-    }
-    return stored;
-  }, [ctx]);
 
   const createCard = useCallback(
     async (input: KanbanTaskInput) => {
@@ -688,12 +647,11 @@ export default function KanbanWidget({
           name = `${base} ${++n}`;
         }
         const file = await app.vault.create(`${dir}${name}.md`, "");
-        const attachments = await storeAttachments(file.path, input.files);
-        await app.vault.modify(file, serializeKanbanTaskBody({
+        await saveWithTaskAttachments(app, file, input.files, attachments => app.vault.modify(file, serializeKanbanTaskBody({
           description: input.description,
           checklist: input.checklist,
           attachments: [...input.attachments, ...attachments],
-        }));
+        })));
         await app.fileManager.processFrontMatter(file, (fm) => {
           const frontmatter = fm as FrontmatterRecord;
           if (tagFilter) {
@@ -705,8 +663,7 @@ export default function KanbanWidget({
           if (input.status) frontmatter[statusProp] = input.status;
           if (titleProp && !titleProp.startsWith("file.") && input.title) frontmatter[titleProp] = input.title;
           if (input.due) frontmatter[dueProp] = input.due;
-          const completionIndex = uniqueColumns.findIndex((column) => column.value === input.status);
-          if (completionIndex >= 0 && isCompletionColumn(input.status, uniqueColumns[completionIndex].label, completionIndex, uniqueColumns.length)) {
+          if (isBoardCompletion(uniqueColumns, input.status, def.completionColumn)) {
             frontmatter[startedProp] = localIsoDate();
             frontmatter[completedProp] = localIsoDate();
           }
@@ -718,7 +675,7 @@ export default function KanbanWidget({
         console.error("Kanban: failed to create card", e);
       }
     },
-    [ctx, folderFilter, tagFilter, statusProp, titleProp, dueProp, startedProp, completedProp, storeAttachments, uniqueColumns],
+    [ctx, folderFilter, tagFilter, statusProp, titleProp, dueProp, startedProp, completedProp, def.completionColumn, uniqueColumns],
   );
 
   const openNewCard = useCallback(() => {
@@ -728,41 +685,57 @@ export default function KanbanWidget({
 
   async function openEditCard(card: Card) {
     if (!ctx) return;
-    const content = await ctx.app.vault.cachedRead(card.file);
-    const task = parseKanbanTaskBody(contentWithoutFrontmatter(content));
+    const originalPath = card.file.path;
+    let content: string;
+    let fields: FrontmatterRecord;
+    try {
+      content = await ctx.app.vault.read(card.file);
+      fields = taskProperties(content);
+    } catch (error) {
+      new Notice(t("dashboard.fileNotFound"));
+      console.error("Kanban: cannot open task", error);
+      return;
+    }
+    // The preview and metadata cache may predate a sync. Use one snapshot
+    // for the editor fields, the Markdown body and the save conflict check.
+    const body = contentWithoutFrontmatter(content);
+    const task = parseKanbanTaskBody(body);
     new KanbanTaskModal(ctx.app, {
       mode: "edit",
       columns: uniqueColumns,
       initial: {
-        title: card.title,
-        status: card.status,
-        due: card.due,
+        title: formatScalar(cardFieldValue(card.file, fields, titleProp, body)) || card.file.basename,
+        status: formatScalar(fields[statusProp]),
+        due: formatScalar(fields[dueProp]),
         description: task.description,
         checklist: task.checklist,
         attachments: task.attachments,
       },
       onSubmit: async (input) => {
-        const attachments = await storeAttachments(card.file.path, input.files);
-        await ctx.app.fileManager.processFrontMatter(card.file, (fm) => {
-          const frontmatter = fm as FrontmatterRecord;
-          if (input.status) frontmatter[statusProp] = input.status;
-          if (input.due) frontmatter[dueProp] = input.due;
-          else delete frontmatter[dueProp];
-          if (titleProp && !titleProp.startsWith("file.")) frontmatter[titleProp] = input.title;
-          const completionIndex = uniqueColumns.findIndex((column) => column.value === input.status);
-          if (completionIndex >= 0 && isCompletionColumn(input.status, uniqueColumns[completionIndex].label, completionIndex, uniqueColumns.length)) {
-            if (!frontmatter[startedProp]) frontmatter[startedProp] = localIsoDate();
-            if (!frontmatter[completedProp]) frontmatter[completedProp] = localIsoDate();
-          } else {
-            delete frontmatter[completedProp];
-          }
-        });
-        const currentContent = await ctx.app.vault.read(card.file);
-        await ctx.app.vault.modify(card.file, replaceBodyPreservingFrontmatter(currentContent, serializeKanbanTaskBody({
-          description: input.description,
-          checklist: input.checklist,
-          attachments: [...input.attachments, ...attachments],
-        })));
+        const vault = ctx.app.vault;
+        if (card.file.path !== originalPath || (input.files.length && await vault.read(card.file) !== content)) {
+          throw new EditConflict();
+        }
+        await saveWithTaskAttachments(ctx.app, card.file, input.files, attachments =>
+          vault.process(card.file, current => {
+            if (card.file.path !== originalPath) throw new EditConflict();
+            return editTaskNote(content, current, {
+              description: input.description,
+              checklist: input.checklist,
+              attachments: [...input.attachments, ...attachments],
+            }, frontmatter => {
+              if (input.status) frontmatter[statusProp] = input.status;
+              if (input.due) frontmatter[dueProp] = input.due;
+              else delete frontmatter[dueProp];
+              if (titleProp && !titleProp.startsWith("file.")) frontmatter[titleProp] = input.title;
+              if (isBoardCompletion(uniqueColumns, input.status, def.completionColumn)) {
+                if (!frontmatter[startedProp]) frontmatter[startedProp] = localIsoDate();
+                if (!frontmatter[completedProp]) frontmatter[completedProp] = localIsoDate();
+              } else if (def.completionColumn !== "") {
+                delete frontmatter[completedProp];
+              }
+            });
+          }));
         if ((!titleProp || titleProp.startsWith("file.")) && input.title !== card.file.basename) {
           const parent = card.file.parent?.path ?? "";
           const dir = parent ? `${parent}/` : "";

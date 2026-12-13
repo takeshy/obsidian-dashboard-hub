@@ -1,7 +1,8 @@
 import type { DashboardHubPlugin, TimelineAiSettings, TimelineAnswerRequest } from "src/plugin";
 import { TFile, type Vault } from "obsidian";
-import { appendPost, postBlock, splitPosts, timelineThreads, type TimelinePost } from "./timelineThreads";
+import { appendPost, postBlock, timelineThreads, type TimelinePost } from "./timelineThreads";
 import { ensureVaultFolder } from "./dashboardFile";
+import { loadQuestionHistory } from "./timelineDays";
 import { sanitizeTimelineName } from "./timelineEvents";
 
 /** A standalone mention; email addresses and longer handles do not invoke AI. */
@@ -55,11 +56,7 @@ export async function replyToTimelinePost(
   now = new Date(),
 ): Promise<TimelinePost> {
   const dir = `${baseDirectory}/Timeline/${sanitizeTimelineName(name)}`;
-  const prefix = `${dir}/`;
-  const all: TimelinePost[] = [];
-  for (const file of vault.getMarkdownFiles().filter(file => file.path.startsWith(prefix) && /^\d{4}-\d{2}-\d{2}\.md$/.test(file.path.slice(prefix.length)))) {
-    all.push(...splitPosts(await vault.read(file), file.path, file));
-  }
+  const all = await loadQuestionHistory(vault, dir, question);
   const thread = timelineThreads(all).find(thread => [thread.root, ...thread.replies].some(post => post.id === question.id && !post.deleted));
   if (!thread) throw new Error("The Timeline question was deleted or could not be found.");
   const answer = await generateTimelineAnswer(plugin, [thread.root, ...thread.replies], question);

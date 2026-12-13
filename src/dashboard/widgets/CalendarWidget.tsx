@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CalendarDays, CalendarPlus, ChevronLeft, ChevronRight, Clock3, MessageCircle, Plus, X } from "lucide-react";
 import { Notice, Platform, TFile } from "obsidian";
-import { t } from "src/i18n";
+import { getLocale, t } from "src/i18n";
 import type { WidgetContext } from "../types";
 import { DASHBOARD_FOLDER } from "../types";
 import { ensureVaultFolder } from "../dashboardFile";
 import { appendTimelineEntry, moveCalendarEvent } from "../timelineEvents";
+import { appendPost, type TimelinePost } from "../timelineThreads";
+import { useTimelineDays } from "../timelineDays";
 import ObsidianMarkdown from "./ObsidianMarkdown";
 import { TimelineLinkPreviewModal } from "./TimelineLinkPreviewModal";
 
@@ -14,18 +16,9 @@ interface CalendarConfig {
   timelineName?: string;
 }
 
-interface CalendarPost {
-  id: string;
-  createdAt: string;
-  content: string;
-  isEvent: boolean;
-  eventDate: string;
-}
+type CalendarPost = Pick<TimelinePost, "id" | "createdAt" | "content" | "sourcePath"> & { eventDate: string };
 
-const POST_SEPARATOR_RE = /^\s*---\s*\r?\n(?=(?:<!--\s*timeline-post:|\d{4}-\d{2}-\d{2}T))/m;
-const POST_MARKER_RE = /<!--\s*timeline-post:\s*([^>]+?)\s*-->/;
-const ISO_DATE_LINE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
-const EVENT_MARKER_RE = /<!--\s*calendar-event:\s*\d{4}-\d{2}-\d{2}\s*-->/i;
+const EVENT_MARKER_RE = /<!--\s*calendar-event:\s*(\d{4}-\d{2}-\d{2})\s*-->/i;
 
 function pad(value: number): string {
   return String(value).padStart(2, "0");
@@ -40,27 +33,24 @@ function sanitizeName(value: string): string {
     .replace(/\s+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "").slice(0, 80) || "Timeline";
 }
 
-function parsePosts(content: string): CalendarPost[] {
-  return content.split(POST_SEPARATOR_RE).flatMap((raw, index) => {
-    const trimmed = raw.trim();
-    if (!trimmed) return [];
-    const marker = trimmed.match(POST_MARKER_RE);
-    const lines = trimmed.replace(POST_MARKER_RE, "").trim().split(/\r?\n/);
-    const createdAt = marker?.[1]?.trim() || (ISO_DATE_LINE_RE.test(lines[0]?.trim() ?? "") ? lines[0].trim() : "");
-    let bodyStart = ISO_DATE_LINE_RE.test(lines[0]?.trim() ?? "") ? 1 : 0;
-    const idLine = lines[bodyStart]?.match(/^id:\s*(.+?)\s*$/i);
-    if (idLine) bodyStart += 1;
-    if (/^pinned:\s*(true|false)\s*$/i.test(lines[bodyStart]?.trim() ?? "")) bodyStart += 1;
-    const body = lines.slice(bodyStart).join("\n").trim();
-    const eventMatch = body.match(EVENT_MARKER_RE);
-    return body ? [{
-      id: idLine?.[1] ?? `${createdAt}-${index}`,
-      createdAt,
-      content: body,
-      isEvent: eventMatch !== null,
-      eventDate: eventMatch?.[0].match(/\d{4}-\d{2}-\d{2}/)?.[0] ?? "",
-    }] : [];
-  });
+function groupByDay(entries: TimelinePost[][]) {
+  const posts = new Map<string, CalendarPost[]>();
+  const events = new Map<string, CalendarPost[]>();
+  for (const day of entries) {
+    for (const { id, createdAt, content, deleted, sourcePath } of day) {
+      if (deleted) continue;
+      const eventDate = content.match(EVENT_MARKER_RE)?.[1] ?? "";
+      const key = eventDate || dateKey(new Date(createdAt));
+      const index = eventDate ? events : posts;
+      const group = index.get(key) ?? [];
+      group.push({ id, createdAt, content, eventDate, sourcePath });
+      index.set(key, group);
+    }
+  }
+  for (const group of [...posts.values(), ...events.values()]) {
+    group.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+  return { posts, events };
 }
 
 function eventBlock(date: string, time: string, content: string): string {
@@ -69,6 +59,15 @@ function eventBlock(date: string, time: string, content: string): string {
   const title = `${t("dashboard.calendarEvent")} · ${date}${time ? ` ${time}` : ""}`;
   const callout = content.trim().split(/\r?\n/).map((line) => `> ${line}`).join("\n");
   return `${now.toISOString()}\nid: ${id}\n\n<!-- calendar-event: ${date} -->\n> [!calendar] ${title}\n${callout}`;
+}
+
+function calendarLocale(): string {
+  try {
+    return Intl.getCanonicalLocales(document.documentElement.lang || navigator.language)[0];
+  } catch {
+    // Some Linux hosts report POSIX language tags such as en-US@posix.
+    return getLocale();
+  }
 }
 
 function sameMonth(date: Date, month: Date): boolean {
@@ -81,14 +80,29 @@ export default function CalendarWidget({ config: rawConfig, ctx }: { config?: un
   const timelineRoot = `${ctx?.plugin.settings.baseDirectory ?? DASHBOARD_FOLDER}/Timeline`;
   const [month, setMonth] = useState(() => new Date(new Date().getFullYear(), new Date().getMonth(), 1));
   const [selected, setSelected] = useState(() => dateKey(new Date()));
-  const [revision, setRevision] = useState(0);
-  const [events, setEvents] = useState<CalendarPost[]>([]);
-  const [timelinePosts, setTimelinePosts] = useState<CalendarPost[]>([]);
-  const [postDays, setPostDays] = useState<Set<string>>(() => new Set());
-  const [eventDays, setEventDays] = useState<Set<string>>(() => new Set());
-  const [showEventForm, setShowEventForm] = useState(false);
-  const [eventTime, setEventTime] = useState("");
-  const [eventText, setEventText] = useState("");
+  const timelineDays = useTimelineDays(ctx?.app.vault, `${timelineRoot}/${timelineName}`);
+  const [index, setIndex] = useState<{ days: typeof timelineDays; data: ReturnType<typeof groupByDay> | null }>();
+  const [attempt, setAttempt] = useState(0);
+  const current = index?.days === timelineDays ? index.data : undefined;
+  const calendar = current ?? groupByDay([]);
+  const events = calendar.events.get(selected) ?? [];
+  const timelinePosts = calendar.posts.get(selected) ?? [];
+  const [drafts, setDrafts] = useState<Record<string, { text: string; time: string; hidden?: boolean }>>({});
+  const draftKey = `${timelineRoot}/${timelineName}/${selected}`;
+  const draft = drafts[draftKey];
+  const showEventForm = Boolean(draft && !draft.hidden);
+  const eventText = draft?.text ?? "";
+  const eventTime = draft?.time ?? "";
+  const editDraft = (patch: { text?: string; time?: string; hidden?: boolean }) => {
+    setDrafts(previous => ({ ...previous, [draftKey]: { ...(previous[draftKey] ?? { text: "", time: "" }), ...patch } }));
+  };
+  const discardDraft = () => {
+    setDrafts(previous => {
+      const next = { ...previous };
+      delete next[draftKey];
+      return next;
+    });
+  };
   const [savingEvent, setSavingEvent] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -97,43 +111,23 @@ export default function CalendarWidget({ config: rawConfig, ctx }: { config?: un
     onPointerDown: (event: React.PointerEvent) => event.preventDefault(),
   };
 
-  const refresh = useCallback(() => setRevision((value) => value + 1), []);
-  useEffect(() => {
-    if (!ctx) return;
-    const refs = [
-      ctx.app.vault.on("create", refresh),
-      ctx.app.vault.on("delete", refresh),
-      ctx.app.vault.on("rename", refresh),
-      ctx.app.vault.on("modify", refresh),
-    ];
-    return () => refs.forEach((ref) => ctx.app.vault.offref(ref));
-  }, [ctx, refresh]);
-
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      if (!ctx) {
-        setEvents([]);
-        setTimelinePosts([]);
-        setPostDays(new Set());
-        setEventDays(new Set());
-        return;
+      const entries: TimelinePost[][] = [];
+      for (let i = 0; i < timelineDays.length; i += 8) {
+        if (cancelled) return;
+        entries.push(...await Promise.all(timelineDays.slice(i, i + 8).map(day => day.read())));
       }
-      const prefix = `${timelineRoot}/${timelineName}/`;
-      const files = ctx.app.vault.getMarkdownFiles().filter((file) =>
-        file.path.startsWith(prefix) && /^\d{4}-\d{2}-\d{2}\.md$/.test(file.path.slice(prefix.length)),
-      );
-      const loaded = (await Promise.all(files.map(async (file) => parsePosts(await ctx.app.vault.cachedRead(file))))).flat();
-      if (!cancelled) {
-        setEvents(loaded.filter((post) => post.isEvent && post.eventDate === selected).sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
-        setTimelinePosts(loaded.filter((post) => !post.isEvent && dateKey(new Date(post.createdAt)) === selected).sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
-        setPostDays(new Set(loaded.filter((post) => !post.isEvent).map((post) => dateKey(new Date(post.createdAt)))));
-        setEventDays(new Set(loaded.filter((post) => post.isEvent).map((post) => post.eventDate).filter(Boolean)));
-      }
+      if (!cancelled) setIndex({ days: timelineDays, data: groupByDay(entries) });
     };
-    void load();
+    void load().catch(error => {
+      if (cancelled) return;
+      setIndex({ days: timelineDays, data: null });
+      console.error("Calendar: failed to load Timeline", error);
+    });
     return () => { cancelled = true; };
-  }, [ctx, timelineName, timelineRoot, selected, revision]);
+  }, [timelineDays, attempt]);
 
   const days = useMemo(() => {
     const first = new Date(month.getFullYear(), month.getMonth(), 1);
@@ -147,20 +141,13 @@ export default function CalendarWidget({ config: rawConfig, ctx }: { config?: un
   }, [month]);
 
   const today = dateKey(new Date());
-  const locale = document.documentElement.lang || navigator.language;
+  const locale = calendarLocale();
   const monthLabel = new Intl.DateTimeFormat(locale, { year: "numeric", month: "long" }).format(month);
   const selectedLabel = new Intl.DateTimeFormat(locale, { year: "numeric", month: "long", day: "numeric", weekday: "short" })
     .format(new Date(`${selected}T00:00:00`));
   const weekdays = Array.from({ length: 7 }, (_, day) => new Intl.DateTimeFormat(locale, { weekday: "short" }).format(new Date(2024, 0, 7 + day)));
 
   const selectDay = (day: Date) => {
-    if (dateKey(day) !== selected) {
-      setShowEventForm(false);
-      setEventText("");
-      setEventTime("");
-      setEvents([]);
-      setTimelinePosts([]);
-    }
     setSelected(dateKey(day));
     setDetailOpen(true);
     if (!sameMonth(day, month)) setMonth(new Date(day.getFullYear(), day.getMonth(), 1));
@@ -198,9 +185,6 @@ export default function CalendarWidget({ config: rawConfig, ctx }: { config?: un
   }, [detailOpen, showEventForm]);
   const goToday = () => {
     const now = new Date();
-    setShowEventForm(false);
-    setEventText("");
-    setEventTime("");
     setMonth(new Date(now.getFullYear(), now.getMonth(), 1));
     setSelected(dateKey(now));
   };
@@ -214,15 +198,11 @@ export default function CalendarWidget({ config: rawConfig, ctx }: { config?: un
       const existing = ctx.app.vault.getAbstractFileByPath(path);
       const block = eventBlock(selected, eventTime, eventText);
       if (existing instanceof TFile) {
-        const current = (await ctx.app.vault.read(existing)).trim();
-        await ctx.app.vault.modify(existing, `${current}${current ? "\n\n---\n\n" : ""}${block}\n`);
+        await ctx.app.vault.process(existing, current => appendPost(current, block));
       } else {
         await ctx.app.vault.create(path, `${block}\n`);
       }
-      setEventText("");
-      setEventTime("");
-      setShowEventForm(false);
-      refresh();
+      discardDraft();
       new Notice(t("dashboard.calendarEventSaved"));
     } catch (error) {
       console.error("Calendar: failed to save event", error);
@@ -234,7 +214,7 @@ export default function CalendarWidget({ config: rawConfig, ctx }: { config?: un
   const changeEventDate = async (post: CalendarPost, nextDate: string) => {
     if (!ctx || !nextDate || nextDate === post.eventDate) return;
     try {
-      if (await moveCalendarEvent(ctx.app.vault, timelineName, post.id, nextDate, ctx.plugin.settings.baseDirectory)) {
+      if (await moveCalendarEvent(ctx.app.vault, timelineName, post.id, nextDate, ctx.plugin.settings.baseDirectory, post.sourcePath)) {
         try {
           const summary = post.content.replace(EVENT_MARKER_RE, "").trim();
           await appendTimelineEntry(
@@ -247,9 +227,8 @@ export default function CalendarWidget({ config: rawConfig, ctx }: { config?: un
         } catch (error) {
           console.error("Calendar: failed to record Timeline activity", error);
         }
-        refresh();
         new Notice(t("dashboard.calendarEventDateChanged"));
-      }
+      } else new Notice(t("dashboard.calendarEventSaveError"));
     } catch (error) {
       console.error("Calendar: failed to move event", error);
       new Notice(t("dashboard.calendarEventSaveError"));
@@ -265,7 +244,17 @@ export default function CalendarWidget({ config: rawConfig, ctx }: { config?: un
   // Obsidian's focus trap, which immediately steals focus back on every click.
   const portalTarget = rootRef.current?.closest(".modal") ?? rootRef.current?.ownerDocument.body ?? document.body;
 
+  const failure = current === null && (
+    <div role="alert" className="dashboard-hub-db-widget-empty">
+      {t("dashboard.calendarLoadError")}
+      <button type="button" onClick={() => { setIndex(undefined); setAttempt(value => value + 1); }}>
+        {t("dashboard.calendarRetry")}
+      </button>
+    </div>
+  );
+
   return <div ref={rootRef} className="dashboard-hub-db-calendar">
+    {!detailOpen && failure}
     <div className="dashboard-hub-db-calendar-heading">
       <div className="dashboard-hub-db-calendar-title"><CalendarDays size={17} /><span>{monthLabel}</span></div>
       <button type="button" className="dashboard-hub-db-calendar-today" onClick={goToday}>{t("dashboard.calendarToday")}</button>
@@ -281,7 +270,7 @@ export default function CalendarWidget({ config: rawConfig, ctx }: { config?: un
         const key = dateKey(day);
         return <button type="button" key={key} className={`dashboard-hub-db-calendar-day is-${index % 7}${sameMonth(day, month) ? "" : " is-outside"}${key === today ? " is-today" : ""}${key === selected ? " is-selected" : ""}`} onClick={() => selectDay(day)}>
           <span>{day.getDate()}</span>
-          <span className="dashboard-hub-db-calendar-dots">{eventDays.has(key) && <i className="is-event" />}{postDays.has(key) && <i className="is-post" />}</span>
+          <span className="dashboard-hub-db-calendar-dots">{calendar.events.has(key) && <i className="is-event" />}{calendar.posts.has(key) && <i className="is-post" />}</span>
         </button>;
       })}
     </div>
@@ -289,15 +278,16 @@ export default function CalendarWidget({ config: rawConfig, ctx }: { config?: un
       <div className="dashboard-hub-db-calendar-modal" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
         <button type="button" className="dashboard-hub-db-calendar-modal-close" aria-label={t("common.close")} onClick={() => setDetailOpen(false)}><X size={18} /></button>
         <div className="dashboard-hub-db-calendar-detail">
-      <div className="dashboard-hub-db-calendar-detail-heading"><h4>{selectedLabel}</h4><div><span>{events.length + timelinePosts.length}</span><button type="button" title={t("dashboard.calendarAddEvent")} onClick={() => setShowEventForm((value) => !value)}>{showEventForm ? <X size={15} /> : <Plus size={15} />}{t("dashboard.calendarAddEvent")}</button></div></div>
+          {failure}
+      <div className="dashboard-hub-db-calendar-detail-heading"><h4>{selectedLabel}</h4><div><span>{events.length + timelinePosts.length}</span><button type="button" title={t("dashboard.calendarAddEvent")} disabled={savingEvent} onClick={() => editDraft({ hidden: showEventForm })}>{showEventForm ? <X size={15} /> : <Plus size={15} />}{t("dashboard.calendarAddEvent")}</button></div></div>
       {showEventForm && <form className="dashboard-hub-db-calendar-event-form" onSubmit={(event) => { event.preventDefault(); void saveEvent(); }}>
         <div className="dashboard-hub-db-calendar-event-form-title"><span><CalendarPlus size={16} />{t("dashboard.calendarEventFormTitle")}</span><strong>{selected}</strong></div>
-        <label className="dashboard-hub-db-calendar-event-time-field"><span>{t("dashboard.calendarEventTimeOptional")}</span><input type="time" value={eventTime} onChange={(event) => setEventTime(event.target.value)} /></label>
-        <label className="dashboard-hub-db-calendar-event-content-field"><span>{t("dashboard.calendarEventContent")}</span><textarea value={eventText} onChange={(event) => setEventText(event.target.value)} placeholder={t("dashboard.calendarEventPlaceholder")} autoFocus /></label>
-        <div className="dashboard-hub-db-calendar-event-form-actions"><button type="button" {...keepFormFocusProps} onClick={() => { setShowEventForm(false); setEventText(""); setEventTime(""); }}>{t("dashboard.cancel")}</button><button type="submit" className="mod-cta" {...keepFormFocusProps} disabled={!eventText.trim() || savingEvent}>{savingEvent ? t("dashboard.calendarEventSaving") : t("dashboard.calendarEventSave")}</button></div>
+        <label className="dashboard-hub-db-calendar-event-time-field"><span>{t("dashboard.calendarEventTimeOptional")}</span><input type="time" disabled={savingEvent} value={eventTime} onChange={(event) => editDraft({ time: event.target.value })} /></label>
+        <label className="dashboard-hub-db-calendar-event-content-field"><span>{t("dashboard.calendarEventContent")}</span><textarea disabled={savingEvent} value={eventText} onChange={(event) => editDraft({ text: event.target.value })} placeholder={t("dashboard.calendarEventPlaceholder")} autoFocus /></label>
+        <div className="dashboard-hub-db-calendar-event-form-actions"><button type="button" {...keepFormFocusProps} disabled={savingEvent} onClick={discardDraft}>{t("dashboard.cancel")}</button><button type="submit" className="mod-cta" {...keepFormFocusProps} disabled={!eventText.trim() || savingEvent}>{savingEvent ? t("dashboard.calendarEventSaving") : t("dashboard.calendarEventSave")}</button></div>
       </form>}
       {events.length > 0 && ctx && <section className="dashboard-hub-db-calendar-events"><h5><Clock3 size={14} />{t("dashboard.calendarEvents")} <span>{events.length}</span></h5>{events.map((event) => <article key={event.id}><div className="dashboard-hub-db-calendar-event-date"><span>{t("dashboard.calendarEventDate")}</span><input type="date" value={event.eventDate} onChange={(change) => void changeEventDate(event, change.target.value)} /></div><ObsidianMarkdown app={ctx.app} markdown={event.content} sourcePath={`${timelineRoot}/${timelineName}/${selected}.md`} onInternalLinkClick={openInternalLink} /></article>)}</section>}
-      {events.length === 0 && timelinePosts.length === 0 && !showEventForm ? <div className="dashboard-hub-db-widget-empty">{t("dashboard.calendarEmpty")}</div> : <>
+      {current && events.length === 0 && timelinePosts.length === 0 && !showEventForm ? <div className="dashboard-hub-db-widget-empty">{t("dashboard.calendarEmpty")}</div> : <>
         {timelinePosts.length > 0 && ctx && <section><h5><MessageCircle size={14} />{t("dashboard.calendarTimeline")} <span>{timelinePosts.length}</span></h5>{timelinePosts.map((post) => <article key={post.id}><ObsidianMarkdown app={ctx.app} markdown={post.content} sourcePath={`${timelineRoot}/${timelineName}/${selected}.md`} onInternalLinkClick={openInternalLink} /></article>)}</section>}
       </>}
         </div>

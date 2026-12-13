@@ -2,7 +2,8 @@ import { TFile, type Vault } from "obsidian";
 import { ensureVaultFolder } from "./dashboardFile";
 import { DASHBOARD_FOLDER } from "./types";
 
-const SEPARATOR_RE = /^\s*---\s*\r?\n(?=(?:<!--\s*timeline-post:|\d{4}-\d{2}-\d{2}T))/m;
+import { appendPost, FRONTMATTER_RE, POST_SEPARATOR_RE } from "./timelineThreads";
+
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export function sanitizeTimelineName(value: string): string {
@@ -20,7 +21,7 @@ function timelineDir(name: string, baseDirectory = DASHBOARD_FOLDER): string {
 }
 
 function blocks(content: string): string[] {
-  return content.split(SEPARATOR_RE).map((block) => block.trim()).filter(Boolean);
+  return content.replace(FRONTMATTER_RE, "").split(POST_SEPARATOR_RE).map((block) => block.trim()).filter(Boolean);
 }
 
 function entryCreatedAt(block: string): Date | null {
@@ -45,8 +46,21 @@ export async function readTimelineEntriesForDay(vault: Vault, timelineName: stri
   );
 }
 
-async function writeBlocks(vault: Vault, file: TFile, next: string[]): Promise<void> {
-  await vault.modify(file, next.length ? `${next.join("\n\n---\n\n")}\n` : "");
+async function getDayFile(vault: Vault, path: string): Promise<TFile> {
+  const existing = vault.getAbstractFileByPath(path);
+  if (existing instanceof TFile) return existing;
+  try { return await vault.create(path, ""); }
+  catch (error) {
+    const created = vault.getAbstractFileByPath(path);
+    if (created instanceof TFile) return created;
+    throw error;
+  }
+}
+
+function writeBlocks(current: string, posts: string[]): string {
+  const header = current.match(FRONTMATTER_RE)?.[0].trimEnd();
+  const text = [header, posts.join("\n\n---\n\n")].filter(Boolean).join("\n\n");
+  return text ? text + "\n" : "";
 }
 
 export async function appendTimelineEntry(vault: Vault, timelineName: string, body: string, date = new Date(), baseDirectory = DASHBOARD_FOLDER): Promise<void> {
@@ -55,40 +69,83 @@ export async function appendTimelineEntry(vault: Vault, timelineName: string, bo
   const path = `${dir}/${dayKey(date)}.md`;
   const now = new Date();
   const block = `${now.toISOString()}\nid: timeline-${crypto.randomUUID()}\n\n${body.trim()}`;
-  const existing = vault.getAbstractFileByPath(path);
-  if (existing instanceof TFile) {
-    await vault.process(existing, content => {
-      const current = content.trim();
-      return `${current}${current ? "\n\n---\n\n" : ""}${block}\n`;
-    });
-  } else await vault.create(path, `${block}\n`);
+  const file = await getDayFile(vault, path);
+  await vault.process(file, current => appendPost(current, block));
 }
 
-export async function moveCalendarEvent(vault: Vault, timelineName: string, postId: string, nextDate: string, baseDirectory = DASHBOARD_FOLDER): Promise<boolean> {
+const pendingMoves = new WeakMap<Vault, Map<string, Promise<boolean>>>();
+
+export async function moveCalendarEvent(vault: Vault, timelineName: string, postId: string, nextDate: string, baseDirectory = DASHBOARD_FOLDER, sourcePath?: string): Promise<boolean> {
   if (!DAY_RE.test(nextDate)) throw new Error(`Invalid Calendar event date: ${nextDate}`);
   const dir = timelineDir(timelineName, baseDirectory);
+  let queue = pendingMoves.get(vault);
+  if (!queue) {
+    queue = new Map();
+    pendingMoves.set(vault, queue);
+  }
+  const key = dir + "/" + postId;
+  const previous = queue.get(key) ?? Promise.resolve(false);
+  const move = previous.catch(() => false).then(() => moveEvent(vault, dir, postId, nextDate, sourcePath));
+  queue.set(key, move);
+  try {
+    return await move;
+  } finally {
+    if (queue.get(key) === move) queue.delete(key);
+  }
+}
+
+async function moveEvent(vault: Vault, dir: string, postId: string, nextDate: string, sourcePath?: string) {
   const prefix = `${dir}/`;
-  const files = vault.getMarkdownFiles().filter((file) => file.path.startsWith(prefix) && /^\d{4}-\d{2}-\d{2}\.md$/.test(file.path.slice(prefix.length)));
-  let found = "";
+  const isDay = (path: string) => path.startsWith(prefix) && /^\d{4}-\d{2}-\d{2}\.md$/.test(path.slice(prefix.length));
+  const source = sourcePath && isDay(sourcePath) ? vault.getAbstractFileByPath(sourcePath) : null;
+  const files = sourcePath ? (source instanceof TFile ? [source] : []) : vault.getMarkdownFiles().filter(file => isDay(file.path));
+  const path = `${dir}/${nextDate}.md`;
+  const idLine = new RegExp(`^id:\\s*${postId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "mi");
   for (const file of files) {
-    const current = await vault.read(file);
-    const parsed = blocks(current);
-    const index = parsed.findIndex((block) => new RegExp(`^id:\\s*${postId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "mi").test(block));
-    if (index < 0) continue;
-    found = parsed[index]
+    const original = blocks(await vault.read(file)).find(block => idLine.test(block));
+    if (!original) continue;
+    const moved = original
       .replace(/<!--\s*calendar-event:\s*\d{4}-\d{2}-\d{2}\s*-->/i, `<!-- calendar-event: ${nextDate} -->`)
       .replace(/(> \[!calendar\][^\n]*?·\s*)\d{4}-\d{2}-\d{2}/, `$1${nextDate}`);
-    parsed.splice(index, 1);
-    await writeBlocks(vault, file, parsed);
-    break;
+    const originalPath = file.path;
+    let inserted: TFile | undefined;
+    if (originalPath !== path) {
+      const target = await getDayFile(vault, path);
+      await vault.process(target, current => {
+        const existing = blocks(current).find(block => idLine.test(block));
+        if (existing === moved) return current;
+        if (existing) throw new Error("Calendar event changed at destination");
+        inserted = target;
+        return appendPost(current, moved);
+      });
+    }
+    try {
+      await vault.process(file, current => {
+        const posts = blocks(current);
+        const index = posts.indexOf(original);
+        if (file.path !== originalPath || index < 0) throw new Error("Calendar event changed during move");
+        if (originalPath === path) posts[index] = moved;
+        else posts.splice(index, 1);
+        return writeBlocks(current, posts);
+      });
+    } catch (error) {
+      // Never undo a pre-existing copy, or overwrite edits made after our append.
+      if (inserted && inserted.path === path) {
+        try {
+          await vault.process(inserted, current => {
+            const posts = blocks(current);
+            const index = posts.indexOf(moved);
+            if (index < 0 || posts.lastIndexOf(moved) !== index) return current;
+            posts.splice(index, 1);
+            return writeBlocks(current, posts);
+          });
+        } catch (rollbackError) {
+          console.error("Calendar: failed to roll back event move", rollbackError);
+        }
+      }
+      throw error;
+    }
+    return true;
   }
-  if (!found) return false;
-  await ensureVaultFolder(vault, dir);
-  const path = `${dir}/${nextDate}.md`;
-  const target = vault.getAbstractFileByPath(path);
-  if (target instanceof TFile) {
-    const current = (await vault.read(target)).trim();
-    await vault.modify(target, `${current}${current ? "\n\n---\n\n" : ""}${found}\n`);
-  } else await vault.create(path, `${found}\n`);
-  return true;
+  return false;
 }

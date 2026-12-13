@@ -5,7 +5,7 @@ import { generateTimelineAnswer, hasAiMention, replyToTimelinePost } from "./tim
 import { appendPost, splitPosts } from "./timelineThreads";
 
 const path = "Workspace/Timeline/Timeline/2026-10-11.md";
-const file = new TFile(); file.path = path;
+const file = Object.assign(new TFile(), { path, name: "2026-10-11.md", basename: "2026-10-11", stat: { mtime: 0 } });
 const text = "2026-10-11T01:00:00.000Z\nid: question\n\n@ai Explain this";
 const [question] = splitPosts(text, path, file);
 const model: DashboardAiModel = { id: "model", name: "Model", capabilities: { text: true, vaultRead: false, tools: false } };
@@ -21,9 +21,10 @@ function makeVault() {
   const files = new Map([[path, file]]);
   const vault = {
     adapter: { stat: async () => ({ type: "folder" }) },
-    getMarkdownFiles: () => [...files.values()],
+    getFolderByPath: (dir: string) => ({ children: [...files.values()].filter(file => file.path.startsWith(dir + "/")) }),
+    cachedRead: vi.fn(async (file: TFile) => contents.get(file.path) ?? ""),
     getAbstractFileByPath: (path: string) => files.get(path) || Object.assign(new TFolder(), { path }),
-    create: async (path: string, content: string) => { const file = Object.assign(new TFile(), { path }); files.set(path, file); contents.set(path, content); return file; },
+    create: async (path: string, content: string) => { const file = Object.assign(new TFile(), { path, name: path.split("/").pop(), basename: path.slice(-13, -3), stat: { mtime: 0 } }); files.set(path, file); contents.set(path, content); return file; },
     read: async (file: TFile) => contents.get(file.path) || "",
     process: async (file: TFile, fn: (text: string) => string) => { contents.set(file.path, fn(contents.get(file.path) || "")); },
   } as unknown as Vault;
@@ -108,4 +109,11 @@ describe("Timeline @ai replies", () => {
     const { vault, contents } = makeVault(); contents.set(path, "");
     await expect(replyToTimelinePost(vault, plugin, "Timeline", "Workspace", question)).rejects.toThrow("deleted");
   });
+});
+
+it("skips days older than a standalone question", async () => {
+  const { vault } = makeVault();
+  await vault.create("Workspace/Timeline/Timeline/2025-04-04.md", "old");
+  await replyToTimelinePost(vault, provider().plugin, "Timeline", "Workspace", question);
+  expect(vault.cachedRead).not.toHaveBeenCalled();
 });

@@ -4,7 +4,7 @@ import { Bot, ChevronsLeft, ChevronsRight, Copy, ExternalLink, FileText, Loader2
 import { Component, MarkdownRenderer, Notice, Platform, TFile } from "obsidian";
 import { t } from "src/i18n";
 import type { WidgetContext } from "../types";
-import { memoPathFor, readMemos, writeMemos, type DocumentMemo } from "../memo";
+import { memoPathFor, readMemos, changeMemo, watchMemoFiles, type DocumentMemo } from "../memo";
 import { appendTimelineEntry } from "../timelineEvents";
 import { parseFileViewPosition, restoredScrollTop, type FileViewPosition } from "../fileViewPosition";
 import { ConfirmModal } from "src/ui/components/ConfirmModal";
@@ -584,10 +584,10 @@ function SelectionMenu({
 }
 
 function MemoPanel({
+  memoFile,
   sourcePath,
   ctx,
   memos,
-  onMemosChange,
   onClose,
   onCollapse,
   selectedQuote,
@@ -597,9 +597,9 @@ function MemoPanel({
   focusMemoId,
 }: {
   sourcePath: string;
+  memoFile?: TFile;
   ctx: WidgetContext;
   memos: DocumentMemo[] | null;
-  onMemosChange: (memos: DocumentMemo[]) => void;
   onClose: () => void;
   onCollapse: () => void;
   selectedQuote: string;
@@ -609,7 +609,10 @@ function MemoPanel({
   focusMemoId?: string;
 }) {
   const [draft, setDraft] = useState("");
-  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editing, setEditing] = useState<DocumentMemo | null>(null);
+  const editingId = editing?.id;
+  const visibleMemos = editing && !memos?.some(item => item.id === editing.id)
+    ? [...(memos ?? []), editing] : memos;
   const [editText, setEditText] = useState("");
   const [editQuote, setEditQuote] = useState("");
   const [keyboardTarget, setKeyboardTarget] = useState<"compose" | "edit" | null>(null);
@@ -727,15 +730,10 @@ function MemoPanel({
         ...(quote && selectedAnchor?.quotePrefix ? { quotePrefix: selectedAnchor.quotePrefix } : {}),
         ...(quote && selectedAnchor?.quoteSuffix ? { quoteSuffix: selectedAnchor.quoteSuffix } : {}),
       };
-      const next = [
-        ...(memos ?? []),
-        created,
-      ];
-      await writeMemos(ctx.app, sourcePath, next, ctx.plugin.settings.baseDirectory);
+      await changeMemo(ctx.app, sourcePath, { after: created }, ctx.plugin.settings.baseDirectory, memoFile);
       await recordMemoActivity("created", created);
       setDraft("");
       onClearSelectedQuote();
-      onMemosChange(next);
       if (Platform.isMobile) setComposeOpen(false);
     } catch (e) {
       new Notice(`${t("memo.add")}: ${e instanceof Error ? e.message : String(e)}`);
@@ -743,36 +741,26 @@ function MemoPanel({
   };
 
   const startEdit = (memo: DocumentMemo) => {
-    setEditingId(memo.id);
+    setEditing(memo);
     setEditText(memo.text);
     setEditQuote(memo.quote ?? "");
   };
 
   const cancelEdit = () => {
-    setEditingId(null);
+    setEditing(null);
     setEditText("");
     setEditQuote("");
   };
 
   const saveEdit = async () => {
-    if (!editingId || !memos) return;
+    if (!editing) return;
     const text = editText.trim();
     const quote = editQuote.trim();
     if (!text && !quote) return;
-    const next = memos.map((memo) =>
-      memo.id === editingId
-        ? {
-            ...memo,
-            text,
-            ...(quote ? { quote } : { quote: undefined }),
-          }
-        : memo,
-    );
+    const updated = { ...editing, text, quote: quote || undefined };
     try {
-      await writeMemos(ctx.app, sourcePath, next, ctx.plugin.settings.baseDirectory);
-      const updated = next.find((memo) => memo.id === editingId);
-      if (updated) await recordMemoActivity("updated", updated);
-      onMemosChange(next);
+      await changeMemo(ctx.app, sourcePath, { before: editing, after: updated }, ctx.plugin.settings.baseDirectory, memoFile);
+      await recordMemoActivity("updated", updated);
       cancelEdit();
     } catch (e) {
       new Notice(`${t("common.save")}: ${e instanceof Error ? e.message : String(e)}`);
@@ -783,20 +771,19 @@ function MemoPanel({
     if (!memos) return;
     if (!(await new ConfirmModal(ctx.app, t("memo.deleteConfirm")).openAndWait())) return;
     const deleted = memos.find((memo) => memo.id === memoId);
-    const next = memos.filter((memo) => memo.id !== memoId);
+    if (!deleted) return;
     try {
-      await writeMemos(ctx.app, sourcePath, next, ctx.plugin.settings.baseDirectory);
-      if (deleted) await recordMemoActivity("deleted", deleted);
+      await changeMemo(ctx.app, sourcePath, { before: deleted }, ctx.plugin.settings.baseDirectory, memoFile);
+      await recordMemoActivity("deleted", deleted);
     } catch (e) {
       new Notice(`${t("common.delete")}: ${e instanceof Error ? e.message : String(e)}`);
       return;
     }
-    onMemosChange(next);
     if (editingId === memoId) cancelEdit();
   };
 
   const askAiAboutMemoFile = () => {
-    const memoPath = memoPathFor(sourcePath, ctx.plugin.settings.baseDirectory);
+    const memoPath = memoFile?.path ?? memoPathFor(sourcePath, ctx.plugin.settings.baseDirectory);
     void ctx.plugin.openChatWithDraft(
       `Memo file:\n${memoPath}\n\nSource file:\n${sourcePath}`,
     );
@@ -877,12 +864,12 @@ function MemoPanel({
         </span>
       </div>
       <div ref={listRef} className="dashboard-hub-db-memo-list">
-        {memos === null ? (
+        {visibleMemos === null ? (
           <div className="dashboard-hub-db-widget-empty"><Loader2 size={16} /></div>
-        ) : memos.length === 0 ? (
+        ) : visibleMemos.length === 0 ? (
           <div className="dashboard-hub-db-memo-empty">{t("memo.empty")}</div>
         ) : (
-          memos.map((memo) => (
+          visibleMemos.map((memo) => (
             <div
               className={`dashboard-hub-db-memo-item${focusMemoId === memo.id ? " is-focused" : ""}`}
               data-memo-id={memo.id}
@@ -991,10 +978,14 @@ function MemoPanel({
 }
 
 export default function FileWidget({
+  initialMemoId,
+  memoFile,
   config,
   ctx,
 }: {
   config: unknown;
+  initialMemoId?: string;
+  memoFile?: TFile;
   ctx?: WidgetContext;
 }) {
   const cfg = (config ?? {}) as FileConfig;
@@ -1015,7 +1006,7 @@ export default function FileWidget({
   const [selectedAnchor, setSelectedAnchor] = useState<QuoteAnchorData | undefined>(undefined);
   const [selectionMenu, setSelectionMenu] = useState<{ quote: string; x: number; y: number; anchor?: QuoteAnchorData } | null>(null);
   const [memoHover, setMemoHover] = useState<{ x: number; y: number; text: string; count: number } | null>(null);
-  const [focusMemoId, setFocusMemoId] = useState<string | undefined>(undefined);
+  const [focusMemoId, setFocusMemoId] = useState(initialMemoId);
   const [loading, setLoading] = useState(false);
   const markdownRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -1203,28 +1194,21 @@ export default function FileWidget({
     };
   }, [app, filePath, kind, content]);
 
-  const reloadMemos = useCallback(() => {
-    if (!ctx || !path) {
-      setMemos(null);
-      return;
-    }
-    void readMemos(ctx.app, path, ctx.plugin.settings.baseDirectory).then(setMemos);
-  }, [ctx, path]);
-
+  const memoBase = ctx?.plugin.settings.baseDirectory;
   useEffect(() => {
-    if (!ctx || !path) {
-      setMemos(null);
-      return;
-    }
-    reloadMemos();
-    const onModify = () => reloadMemos();
-    ctx.app.vault.on("modify", onModify);
-    ctx.app.vault.on("create", onModify);
-    return () => {
-      ctx.app.vault.off("modify", onModify);
-      ctx.app.vault.off("create", onModify);
+    setMemos(null);
+    if (!app || !path) return;
+    let revision = 0;
+    const refresh = () => {
+      const request = ++revision;
+      void readMemos(app, path, memoBase, memoFile).then(next => {
+        if (request === revision) setMemos(next);
+      }).catch(error => console.error("Could not load memos", error));
     };
-  }, [ctx, path, reloadMemos]);
+    const stop = watchMemoFiles(app, memoBase, path, refresh, memoFile);
+    refresh();
+    return () => { revision++; stop(); };
+  }, [app, path, memoBase, memoFile]);
 
   if (!ctx) return null;
 
@@ -1545,13 +1529,13 @@ export default function FileWidget({
     return <div className="dashboard-hub-db-widget-empty">{t("dashboard.fileSelectFile")}</div>;
   }
 
-  if (!file) {
-    return <div className="dashboard-hub-db-widget-empty">{t("dashboard.fileNotFound")}: {path}</div>;
-  }
+  const missingSource = <div className="dashboard-hub-db-widget-empty">{t("dashboard.fileNotFound")}: {path}</div>;
+  if (!file && !memoFile) return missingSource;
 
   // Dismiss the launcher modal first, otherwise it stays stacked over the note
   // that was just opened behind it.
   const openFile = () => {
+    if (!file) return;
     ctx.closeHost?.();
     const leaf = ctx.app.workspace.getLeaf(true);
     void leaf.openFile(file).then(() => {
@@ -1559,6 +1543,7 @@ export default function FileWidget({
     });
   };
   const saveText = async (next: string) => {
+    if (!file) return;
     await ctx.app.vault.modify(file, next);
     setContent(next);
   };
@@ -1574,13 +1559,14 @@ export default function FileWidget({
         <NotebookPen size={14} />
       </button>
       <span className="dashboard-hub-db-markdown-path" title={path}>{path}</span>
-      <button type="button" className="dashboard-hub-db-markdown-open" onClick={openFile} title={t("dashboard.kanbanOpenNote")}>
+      <button type="button" className="dashboard-hub-db-markdown-open" disabled={!file} onClick={openFile} title={t("dashboard.kanbanOpenNote")}>
         <ExternalLink size={14} />
       </button>
     </div>
   );
 
   const body = () => {
+    if (!file) return missingSource;
     if (loading && (kind !== "markdown" || content === null)) {
       return <div className="dashboard-hub-db-widget-empty"><Loader2 size={16} />{t("dashboard.loading")}</div>;
     }
@@ -1658,10 +1644,11 @@ export default function FileWidget({
         )}
         {memoPanelOpen && !memoPanelCollapsed && (
           <MemoPanel
+            key={path}
             sourcePath={path}
+            memoFile={memoFile}
             ctx={ctx}
             memos={memos}
-            onMemosChange={setMemos}
             onClose={() => updateConfig({ memoPanelOpen: false, memoPanelCollapsed: false })}
             onCollapse={() => updateConfig({ memoPanelCollapsed: true })}
             selectedQuote={selectedQuote}
@@ -1671,7 +1658,7 @@ export default function FileWidget({
               setSelectedAnchor(undefined);
             }}
             onQuoteClick={jumpToQuote}
-            focusMemoId={focusMemoId}
+            focusMemoId={memos ? focusMemoId : undefined}
           />
         )}
         <div

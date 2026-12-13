@@ -13,6 +13,8 @@ export interface KanbanBoardDefinition {
   dueProperty?: string;
   startedProperty?: string;
   completedProperty?: string;
+  /** Absent for automatic detection, empty to disable. */
+  completionColumn?: string;
   columns?: Array<{ value: string; label: string }>;
   showUnspecified?: boolean;
   displayFields?: Array<string | { field: string; label?: string; maxLength?: number }>;

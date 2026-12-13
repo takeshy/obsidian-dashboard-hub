@@ -20,7 +20,11 @@ The connected Hub's default text model receives the thread's text, without readi
 
 
 You can post directly to a Timeline with tags, wikilinks, pinned posts, filters,
-and image attachments. Dashboard Hub can also add entries for these actions:
+and image attachments. On mobile, tap outside the composer to hide it. **Resume draft**
+restores your text, images, and reply target while the widget stays open. Tap × in
+the composer toolbar to discard the draft. Switching to another Timeline also clears it.
+
+Dashboard Hub can also add entries for these actions.
 
 | When you… | The Timeline records |
 | --- | --- |
@@ -35,7 +39,7 @@ Entries are stored as Obsidian callouts in
 `<Base directory>/Timeline/<name>/YYYY-MM-DD.md`, one file per day. Calendar
 shows events and posts from a selected Timeline in a monthly view. Automatic
 memo, Kanban, and Calendar activity uses the global **Activity Timeline name**,
-which defaults to `Timeline`.
+which defaults to `Timeline`. Calendar keeps a separate event draft and time for each date while the widget stays open. Return to a date to resume typing.
 
 ### Post to Bluesky
 
@@ -66,8 +70,9 @@ replacement for a dedicated password manager.
 
 Open a PDF, EPUB, or Markdown note in the File widget, select text, and save a
 memo with its quote context. Saved ranges are highlighted while the memo panel
-is open, and selecting a memo jumps back to the source. MemoList provides a
-searchable index, and memo changes are recorded in the activity Timeline.
+is open, and selecting a memo jumps back to the source. MemoList searches file names,
+paths, memo text, and quotes. Select a matching passage to highlight its memo in
+the panel. MemoList opens the selected memo file even if its source document is missing. Memo changes are recorded in the activity Timeline.
 
 ![Taking linked reading memos from a PDF](docs/images/dashboard-memos.gif)
 
@@ -96,6 +101,9 @@ files.
 | **Base** | Obsidian's native Bases tables, cards, lists, and kanban, with an editor for the first view. Native kanban requires Obsidian 1.14+. |
 | **Web Embed** | Any embeddable HTTP or HTTPS page, with a quick link to open it in the browser. |
 | **Workflow** | Run a connected Hub workflow and keep its Markdown or HTML output on the dashboard. |
+
+In Kanban settings, **Completion column** lets you select one status or use automatic detection. **None** leaves existing completion dates untouched and disables automatic completion date changes.
+If the task note changes during editing, the editor keeps your input and stops the save. Reading memos also check for conflicting edits to the same memo.
 
 To migrate an existing Kanban board to native Bases, add a Base widget and select a `.kanban` file under **Create new base → From a Kanban board** in its settings. This creates a new `.base` in `<Base directory>/Bases`, reusing the notes, filters, status property, column order, and display fields. The original board and notes are kept. Legacy inline dashboard boards are converted to `.kanban` files when the dashboard opens, and can then be copied. Check the new Base before removing the old Kanban widget.
 

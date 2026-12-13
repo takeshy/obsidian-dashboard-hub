@@ -20,8 +20,9 @@ interface ParsedPostBlock {
   post: TimelinePost | null;
 }
 
+export const FRONTMATTER_RE = /^---\r?\n(?:[^\n]*\n)*?---[ \t]*(?:\r?\n|$)/;
 const POST_MARKER_RE = /<!--\s*timeline-post:\s*([^>]+?)\s*-->/;
-const POST_SEPARATOR_RE = /^\s*---\s*\r?\n(?=(?:<!--\s*timeline-post:|\d{4}-\d{2}-\d{2}T))/m;
+export const POST_SEPARATOR_RE = /^\s*---\s*\r?\n(?=(?:<!--\s*timeline-post:|\d{4}-\d{2}-\d{2}T))/m;
 const ISO_DATE_LINE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 
 function parsePostBlock(raw: string, index: number, sourcePath: string, sourceFile: TFile): TimelinePost | null {
@@ -63,9 +64,14 @@ function parsePostBlock(raw: string, index: number, sourcePath: string, sourceFi
 
 function parsePostBlocks(content: string, sourcePath: string, sourceFile: TFile): ParsedPostBlock[] {
   const ids = new Set<string>();
-  return content
-    .split(POST_SEPARATOR_RE)
-    .map((raw, index) => {
+  const header = content.match(FRONTMATTER_RE)?.[0] ?? "";
+  const body = content.slice(header.length);
+  // Previously the closing YAML delimiter split off a block before the
+  // first timestamp. Its position is part of legacy IDs referenced by replies.
+  const offset = header && /^\s*(?:<!--\s*timeline-post:|\d{4}-\d{2}-\d{2}T)/.test(body) ? 1 : 0;
+  return body.split(POST_SEPARATOR_RE)
+    .map((raw, position) => {
+      const index = position + offset;
       const post = parsePostBlock(raw, index, sourcePath, sourceFile);
       // Older activity writers could emit the same ID within one millisecond.
       // Keep each post addressable and persist its repaired ID on the next edit.
@@ -88,12 +94,14 @@ export function splitPosts(content: string, sourcePath: string, sourceFile: TFil
 
 export function appendPost(content: string, postBlock: string): string {
   const current = content.trim();
+  if (current && !current.replace(FRONTMATTER_RE, "").trim()) return `${current}\n\n${postBlock}\n`;
   if (!current) return `${postBlock}\n`;
   return `${current}\n\n---\n\n${postBlock}\n`;
 }
 
-function serializeBlocks(blocks: ParsedPostBlock[]): string {
-  return blocks.map((block) => block.raw.trim()).filter(Boolean).join("\n\n---\n\n") + "\n";
+function serializeBlocks(content: string, blocks: ParsedPostBlock[]): string {
+  const header = content.match(FRONTMATTER_RE)?.[0].trimEnd();
+  return (header ? header + "\n\n" : "") + blocks.map((block) => block.raw.trim()).filter(Boolean).join("\n\n---\n\n") + "\n";
 }
 
 export function replacePostContent(content: string, file: TFile, postId: string, nextBody: string): string | null {
@@ -106,7 +114,7 @@ export function replacePostContent(content: string, file: TFile, postId: string,
       post: block.post,
     };
   });
-  return changed ? serializeBlocks(blocks) : null;
+  return changed ? serializeBlocks(content, blocks) : null;
 }
 
 export function setPostPinnedContent(content: string, file: TFile, postId: string, pinned: boolean): string | null {
@@ -119,13 +127,13 @@ export function setPostPinnedContent(content: string, file: TFile, postId: strin
       post: { ...block.post, pinned },
     };
   });
-  return changed ? serializeBlocks(blocks) : null;
+  return changed ? serializeBlocks(content, blocks) : null;
 }
 
 export function deletePostContent(content: string, file: TFile, postId: string): string | null {
   const blocks = parsePostBlocks(content, file.path, file);
   if (!blocks.some(block => block.post?.id === postId)) return null;
-  return serializeBlocks(blocks.map(block => block.post?.id === postId
+  return serializeBlocks(content, blocks.map(block => block.post?.id === postId
     ? { ...block, raw: postBlock({ ...block.post, deleted: true, content: "" }) } : block));
 }
 

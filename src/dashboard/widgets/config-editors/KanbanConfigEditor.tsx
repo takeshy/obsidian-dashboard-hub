@@ -18,6 +18,8 @@ interface KanbanConfig {
   folder?: string;
   statusProperty?: string;
   titleProperty?: string;
+  /** Absent for automatic detection, empty to disable. */
+  completionColumn?: string;
   columns?: KanbanColumn[];
   showUnspecified?: boolean;
   displayFields?: Array<string | KanbanDisplayField>;
@@ -78,6 +80,7 @@ export function KanbanConfigEditor({
   const rawCfg = (config ?? {}) as KanbanConfig;
   const baseDirectory = plugin.settings.baseDirectory;
   const [fileCfg, setFileCfg] = useState<KanbanConfig | null>(null);
+  const [clearedColumn, setClearedColumn] = useState<number | null>(null);
   const [fileMissing, setFileMissing] = useState(false);
   const writeQueue = useRef<Promise<void>>(Promise.resolve());
   const kanbanPaths = useMemo(() => app.vault.getFiles()
@@ -116,6 +119,7 @@ export function KanbanConfigEditor({
 
   const update = (patch: Partial<KanbanConfig>) => {
     const next = { ...cfg, ...patch };
+    if (next.completionColumn === undefined) delete next.completionColumn;
     if (rawCfg.kanban) {
       setFileCfg(next);
       const file = app.vault.getAbstractFileByPath(rawCfg.kanban);
@@ -151,7 +155,8 @@ export function KanbanConfigEditor({
 
   const updateColumn = (index: number, patch: Partial<KanbanColumn>) => {
     const next = columns.map((c, i) => (i === index ? { ...c, ...patch } : c));
-    update({ columns: next });
+    const selected = cfg.completionColumn && columns[index].value === cfg.completionColumn;
+    update({ columns: next, ...(selected ? { completionColumn: next[index].value } : {}) });
   };
 
   const addColumn = () => {
@@ -159,7 +164,10 @@ export function KanbanConfigEditor({
   };
 
   const removeColumn = (index: number) => {
-    update({ columns: columns.filter((_, i) => i !== index) });
+    update({
+      columns: columns.filter((_, i) => i !== index),
+      ...(cfg.completionColumn === columns[index].value ? { completionColumn: "" } : {}),
+    });
   };
 
   const moveColumn = (index: number, dir: -1 | 1) => {
@@ -250,8 +258,18 @@ export function KanbanConfigEditor({
           <div className="dashboard-hub-db-kanban-config-col" key={i}>
             <input
               type="text"
-              value={col.value}
-              onChange={(e) => updateColumn(i, { value: e.target.value })}
+              value={clearedColumn === i ? "" : col.value}
+              onBlur={() => setClearedColumn(null)}
+              onChange={event => {
+                const value = event.target.value;
+                // A transient blank during a rename must not persist the "None" sentinel.
+                if (!value && col.value && col.value === cfg.completionColumn) {
+                  setClearedColumn(i);
+                  return;
+                }
+                setClearedColumn(null);
+                updateColumn(i, { value });
+              }}
               placeholder={t("dashboard.kanbanColumnValue")}
             />
             <input
@@ -277,6 +295,23 @@ export function KanbanConfigEditor({
         </button>
       </div>
 
+      <div className="dashboard-hub-db-field">
+        <label>{t("dashboard.kanbanCompletionColumn")}</label>
+        <select
+          aria-label={t("dashboard.kanbanCompletionColumn")}
+          value={cfg.completionColumn == null ? "auto" : cfg.completionColumn ? "status:" + cfg.completionColumn : "none"}
+          onChange={event => {
+            const value = event.target.value;
+            update({ completionColumn: value === "auto" ? undefined : value === "none" ? "" : value.slice(7) });
+          }}
+        >
+          <option value="auto">{t("dashboard.kanbanCompletionAuto")}</option>
+          <option value="none">{t("dashboard.kanbanCompletionNone")}</option>
+          {columns.map((col, index) => col.value && (
+            <option key={index} value={"status:" + col.value}>{col.label || col.value}</option>
+          ))}
+        </select>
+      </div>
       <div className="dashboard-hub-db-field">
         <label>{t("dashboard.kanbanDisplayFields")}</label>
         {displayFields.map((field, i) => (

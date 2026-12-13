@@ -1,3 +1,6 @@
+import { parseYaml, stringifyYaml } from "obsidian";
+import { EditConflict } from "./editConflict";
+
 export const TASK_DETAILS_START = "<!-- dashboard-hub:task-details:start -->";
 export const TASK_DETAILS_END = "<!-- dashboard-hub:task-details:end -->";
 
@@ -58,13 +61,60 @@ export function serializeKanbanTaskBody(task: KanbanTaskBody): string {
     .join("\n\n") + "\n";
 }
 
-/** Replace only a task note's Markdown body while retaining its frontmatter verbatim. */
-export function replaceKanbanTaskBody(content: string, task: KanbanTaskBody): string {
-  const frontmatter = content.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/)?.[0] ?? "";
-  return `${frontmatter}${serializeKanbanTaskBody(task)}`;
+function taskHeader(content: string) {
+  return content.match(/^---[ \t]*\r?\n((?:[^\n]*\n)*?)---[ \t]*(?:\r?\n|$)/);
 }
 
-export function isCompletionColumn(value: string, label: string, _index: number, _columnCount: number): boolean {
-  const completion = /\b(done|complete|completed|finished)\b/i;
-  return completion.test(value.trim()) || completion.test(label.trim()) || /(完了|終了|済)/.test(`${value} ${label}`);
+export function contentWithoutFrontmatter(content: string) {
+  return content.slice(taskHeader(content)?.[0].length ?? 0).trim();
+}
+
+/** Replace only a task note's Markdown body while retaining its frontmatter verbatim. */
+export function replaceKanbanTaskBody(content: string, task: KanbanTaskBody): string {
+  return joinTaskNote(taskHeader(content)?.[0] ?? "", serializeKanbanTaskBody(task));
+}
+
+function joinTaskNote(frontmatter: string, body: string) {
+  const separator = frontmatter && !frontmatter.endsWith("\n") ? "\n" : "";
+  return frontmatter + separator + body;
+}
+
+export function isCompletionColumn(value: string, label: string): boolean {
+  const names = [value, label].map(name => (name ?? "").trim().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""));
+  if (names.some(name => /未完了|未終了|未済|\bnot[\s_-]+(?:done|completed?|finished)\b/i.test(name))) return false;
+  return names.some(name => /^(done|complete|completed|finished|完了|終了|済|完了済み?)$/i.test(name));
+}
+
+export function isBoardCompletion(
+  columns: { value: string; label: string }[], status: string, configured?: string,
+): boolean {
+  const column = columns.find(item => item.value === status);
+  if (!column || !status) return false;
+  return configured == null ? isCompletionColumn(status, column.label) : configured === status;
+}
+
+export function taskProperties(content: string): Record<string, unknown> {
+  const header = taskHeader(content);
+  const fields: unknown = header ? parseYaml(header[1]) ?? {} : {};
+  if (typeof fields !== "object" || !fields || Array.isArray(fields)) throw new Error("Invalid task frontmatter");
+  return fields as Record<string, unknown>;
+}
+
+/** Run inside Vault.process so the conflict check covers both body and properties. */
+export function editTaskNote(
+  original: string, current: string, task: KanbanTaskBody,
+  update: (fields: Record<string, unknown>) => void,
+): string {
+  if (original !== current) throw new EditConflict();
+  const fields = taskProperties(current);
+  const before = JSON.stringify(fields);
+  update(fields);
+  const oldHeader = taskHeader(current)?.[0] ?? "";
+  const newHeader = before === JSON.stringify(fields) ? oldHeader
+    : "---\n" + stringifyYaml(fields).trimEnd() + "\n---\n";
+  const previous = current.slice(oldHeader.length);
+  const body = serializeKanbanTaskBody(task);
+  const unchanged = body === serializeKanbanTaskBody(parseKanbanTaskBody(previous));
+  if (unchanged) return newHeader + previous;
+  return joinTaskNote(newHeader, body);
 }

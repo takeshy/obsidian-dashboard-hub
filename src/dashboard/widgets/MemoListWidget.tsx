@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, FileText, Loader2, Search } from "lucide-react";
 import { t } from "src/i18n";
 import type { WidgetContext } from "../types";
-import { listMemoFiles } from "../memo";
+import { listMemoFiles, searchMemoFiles, watchMemoFiles } from "../memo";
 import FileWidget from "./FileWidget";
 
 const PAGE_SIZE = 20;
@@ -15,35 +15,31 @@ export default function MemoListWidget({ ctx }: { ctx?: WidgetContext }) {
   const [rows, setRows] = useState<Awaited<ReturnType<typeof listMemoFiles>> | null>(null);
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(0);
-  const [selectedSource, setSelectedSource] = useState<string | null>(null);
+  const [selected, setSelected] = useState<Awaited<ReturnType<typeof listMemoFiles>>[number] | null>(null);
+  const [selectedMemoId, setSelectedMemoId] = useState<string>();
   const [detailConfig, setDetailConfig] = useState<Record<string, unknown> | null>(null);
 
-  const refresh = useCallback(() => {
-    if (!ctx) return;
-    void listMemoFiles(ctx.app, ctx.plugin.settings.baseDirectory).then(setRows);
-  }, [ctx]);
-
+  const app = ctx?.app;
+  const base = ctx?.plugin.settings.baseDirectory;
   useEffect(() => {
-    refresh();
-    if (!ctx) return;
-    const onChange = () => refresh();
-    ctx.app.vault.on("modify", onChange);
-    ctx.app.vault.on("create", onChange);
-    ctx.app.vault.on("delete", onChange);
-    return () => {
-      ctx.app.vault.off("modify", onChange);
-      ctx.app.vault.off("create", onChange);
-      ctx.app.vault.off("delete", onChange);
+    if (!app) return;
+    const cache = new WeakMap();
+    let revision = 0;
+    const refresh = () => {
+      const request = ++revision;
+      void listMemoFiles(app, base, cache).then(next => {
+        if (revision === request) setRows(next);
+      }).catch(error => console.error("Could not load memo list", error));
     };
-  }, [ctx, refresh]);
-
-  const items = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return (rows ?? []).filter((row) => {
-      const source = row.source.toLowerCase();
-      return !q || source.includes(q) || baseName(source).toLowerCase().includes(q);
+    const stop = watchMemoFiles(app, base, undefined, file => {
+      cache.delete(file);
+      refresh();
     });
-  }, [rows, query]);
+    refresh();
+    return () => { revision++; stop(); };
+  }, [app, base]);
+
+  const items = useMemo(() => searchMemoFiles(rows ?? [], query), [rows, query]);
 
   const pageCount = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
   const currentPage = Math.min(page, pageCount - 1);
@@ -51,9 +47,9 @@ export default function MemoListWidget({ ctx }: { ctx?: WidgetContext }) {
 
   if (!ctx) return null;
 
-  if (selectedSource) {
+  if (selected) {
     const config = detailConfig ?? {
-      path: selectedSource,
+      path: selected.source,
       showHeader: true,
       memoPanelOpen: true,
       memoPanelCollapsed: false,
@@ -61,6 +57,8 @@ export default function MemoListWidget({ ctx }: { ctx?: WidgetContext }) {
     return (
       <FileWidget
         config={config}
+        initialMemoId={selectedMemoId}
+        memoFile={selected.file}
         ctx={{
           ...ctx,
           onConfigChange: (next) => setDetailConfig(next as Record<string, unknown>),
@@ -88,16 +86,17 @@ export default function MemoListWidget({ ctx }: { ctx?: WidgetContext }) {
         ) : pageItems.length === 0 ? (
           <div className="dashboard-hub-db-widget-empty">{t("memoList.empty")}</div>
         ) : (
-          pageItems.map((row) => {
+          pageItems.map(({ row, memoId, preview }) => {
             const latest = row.memos[row.memos.length - 1];
             return (
               <button
-                key={row.file.path}
+                key={JSON.stringify([row.file.path, memoId])}
                 type="button"
                 className="dashboard-hub-db-memolist-row"
                 title={row.source}
                 onClick={() => {
-                  setSelectedSource(row.source);
+                  setSelected(row);
+                  setSelectedMemoId(memoId);
                   setDetailConfig({
                     path: row.source,
                     showHeader: true,
@@ -105,7 +104,7 @@ export default function MemoListWidget({ ctx }: { ctx?: WidgetContext }) {
                     memoPanelCollapsed: false,
                   });
                   ctx.requestMaximize?.(() => {
-                    setSelectedSource(null);
+                    setSelected(null);
                     setDetailConfig(null);
                   });
                 }}
@@ -114,7 +113,7 @@ export default function MemoListWidget({ ctx }: { ctx?: WidgetContext }) {
                 <span className="dashboard-hub-db-memolist-text">
                   <strong>{baseName(row.source)}</strong>
                   <small>{row.source}</small>
-                  {latest && <em>{row.memos.length} {t("memo.countUnit")} - {latest.text}</em>}
+                  {preview ? <em>{preview}</em> : latest && <em>{row.memos.length} {t("memo.countUnit")} - {latest.text}</em>}
                 </span>
                 <time>{new Date(row.file.stat.mtime).toLocaleDateString()}</time>
               </button>

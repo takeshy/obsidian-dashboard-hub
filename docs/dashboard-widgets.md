@@ -69,6 +69,7 @@ Settings:
 - Status property - frontmatter property used for columns; default `status`.
 - Title property - frontmatter property shown as card title; empty uses file name.
 - Columns - ordered list of status values and labels.
+- Completion column - detect common completion names, choose a single status, or select **None** to leave completion dates untouched. Automatic detection excludes negative labels such as `Not Done` and `未完了`.
 - Display fields - ordered frontmatter fields shown below the title, such as `priority` or `due`.
 - Show unmatched cards column - shows an "Unspecified" column for notes whose status matches no configured column.
 - Activity logging - every move to a different column appends a `Kanban · <board name>` info callout with the task link and old/new status labels to the plugin's configured activity Timeline.
@@ -100,6 +101,10 @@ derivation when opened.
 
 The Timeline widget stores short dated posts under `<Base directory>/Timeline/<name>/`, one Markdown file per day. It renders a chronological feed (oldest first) that auto-scrolls to the latest post, with composer, filters, pinned posts, image attachments, inline editing, and AI-assisted rewriting. A Load older button at the top of the feed loads earlier posts.
 
+On mobile, tapping the backdrop hides the composer. **Resume draft** brings back the text, images, and reply target until you close the widget or change its Timeline. The × in the composer toolbar discards the draft.
+
+Timeline reads recent day files first and continues as needed to include complete threads. Filters search the full history. Calendar and Timeline share parsed day files while open and refresh them when those files change.
+
 Settings:
 
 - Timeline name - folder name under `<Base directory>/Timeline/`; sanitized for file paths.
@@ -115,7 +120,7 @@ The Bluesky button on a post opens a publish dialog for that thread. Each post i
 
 The Calendar widget connects to one named Timeline and shows a fixed-size monthly calendar. Day markers distinguish scheduled events and Timeline activity.
 
-Clicking a date opens a modal instead of expanding the widget. The modal shows events scheduled for the date and Timeline posts written on the date.
+Clicking a date opens a modal. Unsaved event text and time stay with that date until you save, cancel, or close the widget. The modal shows events scheduled for the date and Timeline posts written on the date.
 
 ![Calendar day details](../../../images/calendar_date.png)
 
@@ -130,9 +135,9 @@ Settings:
 
 # MemoList Widget
 
-The MemoList widget lists File-widget memo files under `<Base directory>/Memos/`. Use it as an index for reading notes across PDFs, EPUBs, Markdown notes, and other files. A search box filters rows by source file path, and long lists are paginated 20 rows per page.
+The MemoList widget lists File-widget memo files under `<Base directory>/Memos/`. Use it as an index for reading notes across PDFs, EPUBs, Markdown notes, and other files. Search matches source paths, memo text, and quotes. Each matching memo has a preview. Select it to focus the memo in the panel. Long lists are paginated 20 rows per page.
 
-Clicking a memo row does not navigate away from the dashboard. The MemoList widget maximizes and temporarily displays the selected source file with its memo panel open. Restoring the widget returns to the MemoList.
+Clicking a memo row does not navigate away from the dashboard. The MemoList widget maximizes and temporarily displays the selected source file with its memo panel open. Restoring the widget returns to the MemoList. The selected memo file is used for both reading and editing, including when multiple files refer to the same document. If the source document is missing, you can still read the memos.
 
 # Unknown Widget Placeholder
 

@@ -120,3 +120,49 @@ describe("Timeline activity events", () => {
     expect(readPaths).toEqual(["Dashboards/Timeline/Timeline/2026-07-23.md"]);
   });
 });
+
+it("moves from the supplied event file without scanning older days or another Timeline", async () => {
+  const source = "Work/Timeline/Tasks/2026-01-20.md";
+  const { vault, readPaths, contents } = makeVault({
+    "Work/Timeline/Tasks/2026-01-01.md": "older",
+    [source]: "2026-01-20T01:00:00.000Z\nid: event\n\n<!-- calendar-event: 2026-01-20 -->\n> Review",
+  });
+  expect(await moveCalendarEvent(vault, "Other", "event", "2026-01-23", "Work", source)).toBe(false);
+  expect(await moveCalendarEvent(vault, "Tasks", "event", "2026-01-23", "Work", source)).toBe(true);
+  expect(readPaths).toEqual([source]);
+  expect(contents.get("Work/Timeline/Tasks/2026-01-23.md")).toContain("calendar-event: 2026-01-23");
+});
+
+describe("calendar move conflicts", () => {
+  const dir = "Work/Timeline/Tasks/";
+  const source = dir + "2026-01-20.md";
+  const target = dir + "2026-01-21.md";
+  const event = "2026-01-20T01:00:00.000Z\nid: event\n\n<!-- calendar-event: 2026-01-20 -->\n> Review";
+  const moved = event.replace("event: 2026-01-20", "event: 2026-01-21");
+  const move = (vault: Vault, date = "2026-01-21") => moveCalendarEvent(vault, "Tasks", "event", date, "Work", source);
+
+  it.each(["inserted", "preexisting", "edited"])("rolls back only our unchanged copy (%s)", async mode => {
+    const header = "---\n---\n\n";
+    const { vault, contents } = makeVault({ [source]: event, [target]: header + (mode === "preexisting" ? moved : "") });
+    const process = vault.process.bind(vault);
+    vi.spyOn(vault, "process").mockImplementation(async (file, fn) => {
+      if (file.path === source) {
+        contents.set(source, event + " changed");
+        const current = contents.get(target)!.trimEnd();
+        contents.set(target, current + (mode === "edited" ? " edited" : "") + "\n\n---\n\n2026-01-21T10:00:00.000Z\nid: another\n\nKeep");
+      }
+      return process(file, fn);
+    });
+    await expect(move(vault)).rejects.toThrow();
+    expect(contents.get(source)).toContain("changed");
+    expect(contents.get(target)).toContain("Keep");
+    expect(contents.get(target)!.startsWith(header)).toBe(true);
+    expect(contents.get(target)!.includes(moved)).toBe(mode !== "inserted");
+  });
+
+  it("serializes overlapping moves of the same event", async () => {
+    const { vault, contents } = makeVault({ [source]: event });
+    expect(await Promise.all([move(vault), move(vault, "2026-01-22")])).toEqual([true, false]);
+    expect([...contents.values()].filter(text => text.includes("id: event"))).toHaveLength(1);
+  });
+});

@@ -12,6 +12,13 @@ describe("kanban files", () => {
     const board = { title: "Tasks", folder: "Projects", columns: [{ value: "todo", label: "To do" }] };
     expect(parseKanbanFile(serializeKanbanFile(board))).toEqual(board);
   });
+  it("persists explicit and disabled completion columns in shared boards", () => {
+    for (const completionColumn of ["shipped", ""]) {
+      const config = { kanban: "board.kanban", completionColumn };
+      const board = kanbanDefinitionFromConfig(config);
+      expect(parseKanbanFile(serializeKanbanFile(board))).toEqual({ completionColumn });
+    }
+  });
   it("rejects non-object yaml", () => expect(parseKanbanFile("- item")).toBeNull());
   it("excludes widget-only state from shared definitions", () => {
     expect(kanbanDefinitionFromConfig({

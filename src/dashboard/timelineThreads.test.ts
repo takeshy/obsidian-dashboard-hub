@@ -9,6 +9,15 @@ const reply = "2026-10-12T01:00:00.000Z\nid: reply\nroot-id: root\nreply-to: roo
 const parse = (text: string) => splitPosts(text, file.path, file);
 
 describe("Timeline thread format", () => {
+  it("preserves the shared day file header without treating it as a post", () => {
+    const header = "---\nsource: timeline:Timeline\ntags: [daily]\n---";
+    const text = header + "\n\n" + appendPost(root, reply);
+    expect(parse(text).map(post => post.id)).toEqual(["root", "reply"]);
+    const edited = replacePostContent(text, file, "root", "Changed")!;
+    expect(edited.startsWith(header + "\n\n")).toBe(true);
+    expect(parse(edited).map(post => post.content)).toEqual(["Changed", "Answer"]);
+  });
+
   it("keeps legacy posts, markers, body separators and metadata-like body lines", () => {
     const [post] = parse("<!-- timeline-post: 2026-10-11T01:00:00.000Z -->\n\nhttps: example\n\n---\n\nBody");
     expect(post.content).toBe("https: example\n\n---\n\nBody");
@@ -82,4 +91,27 @@ describe("Timeline thread format", () => {
     expect(timelineThreads(parse(deletePostContent(text, file, "reply")!))[0].replies).toEqual([]);
     expect(replacePostContent(text, file, "missing", "New")).toBeNull();
   });
+});
+
+it.each(["\n", "\r\n"])("preserves the first post after empty YAML (%j)", newline => {
+  const header = ["---", "---", "", ""].join(newline);
+  const content = header + appendPost(root, reply);
+  expect(parse(content).map(post => post.id)).toEqual(["root", "reply"]);
+  const edited = replacePostContent(content, file, "root", "Updated")!;
+  expect(parse(edited).map(post => post.content)).toEqual(["Updated", "Answer"]);
+  expect(parse(appendPost(header, root))[0].id).toBe("root");
+});
+
+it("keeps legacy fallback IDs below YAML so replies stay attached after edits", () => {
+  const timestamp = "2026-10-11T01:00:00.000Z";
+  const id = timestamp + "-1";
+  const text = "---\ntags: [daily]\n---\n\n" + timestamp + "\n\nLegacy";
+  const answer = reply.replaceAll(": root", ": " + id);
+  expect(parse(text)[0].id).toBe(id);
+  for (const content of [text, replacePostContent(text, file, id, "Edit")!]) {
+    const threads = timelineThreads([...parse(content), ...parse(answer)]);
+    expect(threads).toHaveLength(1);
+    expect(threads[0].root.deleted).toBe(false);
+    expect(threads[0].replies[0].id).toBe("reply");
+  }
 });

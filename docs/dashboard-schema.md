@@ -51,7 +51,7 @@ File widgets reference a vault file path and optional header setting, plus persi
 
 Web widgets store a URL and optional header setting. Some sites cannot be embedded because of frame-blocking headers.
 
-Kanban definitions store tag and folder filters, status property, title property, columns, displayed frontmatter fields, and unmatched-column behavior. Per-widget manual card order stays in the `.dashboard` file. Card moves append status-change posts to the plugin's configured activity Timeline.
+Kanban definitions store tag and folder filters, status property, title property, columns, displayed frontmatter fields, and unmatched-column behavior. Omit `completionColumn` for automatic detection, set it to a column status value to use that column alone, or set it to the empty string to disable completion date updates. Per-widget manual card order stays in the `.dashboard` file. Card moves append status-change posts to the plugin's configured activity Timeline.
 
 Timeline widgets store a timeline name, latest post count, and collapse line/character limits (`name`, `latestCount`, `collapseLineLimit`, `collapseCharLimit`). Feed filters are transient UI state and are not stored. Posts are `---`-separated blocks inside per-day Markdown files.
 

@@ -12,7 +12,8 @@ import { TimelineLinkPreviewModal } from "./TimelineLinkPreviewModal";
 import { TimelineAiPanel } from "./TimelineAiPanel";
 import { BlueskyModal } from "./BlueskyModal";
 import { hasAiMention, replyToTimelinePost } from "../timelineAi";
-import { splitPosts, appendPost, replacePostContent, setPostPinnedContent, deletePostContent, timelineThreads, selectTimelineThreads, postBlock, type TimelinePost } from "../timelineThreads";
+import { splitPosts, appendPost, replacePostContent, setPostPinnedContent, deletePostContent, timelineThreads, postBlock, type TimelinePost } from "../timelineThreads";
+import { loadTimelinePage, useTimelineDays } from "../timelineDays";
 import { ConfirmModal } from "src/ui/components/ConfirmModal";
 
 interface TimelineConfig {
@@ -262,40 +263,41 @@ function isImageFile(file: File): boolean {
   return file.type.startsWith("image/") || /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(file.name);
 }
 
-async function loadTimelineFiles(ctx: WidgetContext, name: string, limit: number, filters: TimelineFilters): Promise<{ posts: TimelinePost[]; hasMore: boolean }> {
-  const prefix = `${timelineDir(name, ctx.plugin.settings.baseDirectory)}/`;
+function timelineFilter(filters: TimelineFilters) {
   const word = filters.word.trim().toLowerCase();
   const tagFilter = parseTagFilter(filters.tags);
   const from = filters.from;
   const to = filters.to || filters.from;
-  const dayFiles = ctx.app.vault.getMarkdownFiles()
-    .filter(file => file.path.startsWith(prefix) && /^\d{4}-\d{2}-\d{2}\.md$/.test(file.path.slice(prefix.length)));
-  const posts: TimelinePost[] = [];
-  for (const file of dayFiles) {
-    posts.push(...splitPosts(await ctx.app.vault.cachedRead(file), file.path, file));
-  }
-  return selectTimelineThreads(posts, limit, post => {
+  if (!word && !tagFilter.length && !from && !to && !filters.pinnedOnly) return undefined;
+  return (post: TimelinePost) => {
     const postDay = dateKey(new Date(post.createdAt));
     if (from && postDay < from || to && postDay > to) return false;
     if (word && !post.content.toLowerCase().includes(word)) return false;
+    if (filters.pinnedOnly && !post.pinned) return false;
+    if (!tagFilter.length) return true;
     const tags = new Set(extractPostTags(post.content).map(tag => tag.toLowerCase()));
-    if (tagFilter.some(tag => !tags.has(tag))) return false;
-    return !filters.pinnedOnly || post.pinned;
-  });
+    return tagFilter.every(tag => tags.has(tag));
+  };
 }
 
-export default function TimelineWidget({
-  config,
-  ctx,
-  initialComposerOpen = false,
-}: {
+interface TimelineWidgetProps {
   config: unknown;
   ctx?: WidgetContext;
   initialComposerOpen?: boolean;
-}) {
-  const cfg = (config ?? {}) as TimelineConfig;
+}
+
+export default function TimelineWidget(props: TimelineWidgetProps) {
+  const cfg = (props.config ?? {}) as TimelineConfig;
   const name = sanitizeName(typeof cfg.name === "string" && cfg.name.trim() ? cfg.name : "Timeline");
-  const baseDirectory = ctx?.plugin.settings.baseDirectory ?? DASHBOARD_FOLDER;
+  const baseDirectory = props.ctx?.plugin.settings.baseDirectory ?? DASHBOARD_FOLDER;
+  // Remount before a different directory can see the previous draft, reply,
+  // image URLs or pending callbacks. Unmount also releases attachment previews.
+  return <TimelineView key={timelineDir(name, baseDirectory)} {...props} name={name} baseDirectory={baseDirectory} />;
+}
+
+function TimelineView({ config, ctx, initialComposerOpen = false, name, baseDirectory }:
+  TimelineWidgetProps & { name: string; baseDirectory: string }) {
+  const cfg = (config ?? {}) as TimelineConfig;
   const latestCount = typeof cfg.latestCount === "number" && Number.isFinite(cfg.latestCount) && cfg.latestCount > 0
     ? Math.floor(cfg.latestCount)
     : DEFAULT_LATEST_COUNT;
@@ -306,11 +308,13 @@ export default function TimelineWidget({
     ? Math.floor(cfg.collapseCharLimit)
     : COLLAPSE_CHAR_LIMIT;
 
+  const days = useTimelineDays(ctx?.app.vault, timelineDir(name, baseDirectory));
   const [posts, setPosts] = useState<TimelinePost[]>([]);
   const [loadedCount, setLoadedCount] = useState(latestCount);
   const [hasOlderPosts, setHasOlderPosts] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [loadingOlder, setLoadingOlder] = useState(false);
+  const previousHeight = useRef<number | null>(null);
   const [posting, setPosting] = useState(false);
   const [replyTarget, setReplyTarget] = useState<TimelinePost | null>(null);
   const [openThreads, setOpenThreads] = useState<Set<string>>(() => new Set());
@@ -366,29 +370,10 @@ export default function TimelineWidget({
     textarea.setCssProps({ height: `${Math.min(textarea.scrollHeight, 180)}px` });
   };
 
-  const refresh = useCallback(async () => {
-    if (!ctx || !name) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const loaded = await loadTimelineFiles(ctx, name, loadedCount, filters);
-      setPosts(loaded.posts);
-      setHasOlderPosts(loaded.hasMore);
-    } catch {
-      setError(t("dashboard.fileNotFound"));
-    } finally {
-      setLoading(false);
-    }
-  }, [ctx, name, loadedCount, filters]);
-
   useEffect(() => {
+    previousHeight.current = null;
     setLoadedCount(latestCount);
-  }, [name, latestCount, filters]);
-
-  useEffect(() => {
-    setReplyTarget(null);
-    setOpenThreads(new Set());
-  }, [name, baseDirectory]);
+  }, [name, baseDirectory, latestCount, filters]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -401,28 +386,32 @@ export default function TimelineWidget({
   }, [wordInput]);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  useEffect(() => {
-    if (!ctx) return;
-    const refs = [
-      ctx.app.vault.on("create", (file) => {
-        if (file.path.startsWith(`${timelineDir(name, baseDirectory)}/`)) void refresh();
-      }),
-      ctx.app.vault.on("modify", (file) => {
-        if (file.path.startsWith(`${timelineDir(name, baseDirectory)}/`)) void refresh();
-      }),
-      ctx.app.vault.on("delete", (file) => {
-        if (file.path.startsWith(`${timelineDir(name, baseDirectory)}/`)) void refresh();
-      }),
-      ctx.app.vault.on("rename", (file, oldPath) => {
-        const prefix = `${timelineDir(name, baseDirectory)}/`;
-        if (file.path.startsWith(prefix) || oldPath.startsWith(prefix)) void refresh();
-      }),
-    ];
-    return () => refs.forEach((ref) => ctx.app.vault.offref(ref));
-  }, [ctx, name, baseDirectory, refresh]);
+    let cancelled = false;
+    setLoading(true);
+    setLoadFailed(false);
+    void loadTimelinePage(days, loadedCount, timelineFilter(filters), () => cancelled)
+      .then(page => {
+        if (cancelled || !page) return;
+        setPosts(page.posts);
+        setHasOlderPosts(page.hasMore);
+        const height = previousHeight.current;
+        if (height !== null) {
+          previousHeight.current = null;
+          skipNextScrollToLatestRef.current = true;
+          window.requestAnimationFrame(() => {
+            const el = listRef.current;
+            if (el) el.scrollTop += el.scrollHeight - height;
+          });
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        previousHeight.current = null;
+        setLoadFailed(true);
+      })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [days, loadedCount, filters]);
 
   useEffect(() => {
     imagesRef.current = images;
@@ -512,7 +501,7 @@ export default function TimelineWidget({
   }, []);
 
   useEffect(() => {
-    if (editingPostId) return;
+    if (editingPostId || loading) return;
     if (skipNextScrollToLatestRef.current) {
       skipNextScrollToLatestRef.current = false;
       return;
@@ -522,30 +511,11 @@ export default function TimelineWidget({
     return () => timers.forEach((timer) => window.clearTimeout(timer));
   }, [name, posts.length, loading, editingPostId, scrollToLatest]);
 
-  const loadOlder = useCallback(async () => {
-    if (!ctx || !name || loadingOlder) return;
-    const el = listRef.current;
-    const prevHeight = el?.scrollHeight ?? 0;
-    setLoadingOlder(true);
-    setError(null);
-    try {
-      const nextCount = loadedCount + latestCount;
-      const loaded = await loadTimelineFiles(ctx, name, nextCount, filters);
-      skipNextScrollToLatestRef.current = true;
-      setLoadedCount(nextCount);
-      setPosts(loaded.posts);
-      setHasOlderPosts(loaded.hasMore);
-      window.requestAnimationFrame(() => {
-        const nextEl = listRef.current;
-        if (!nextEl) return;
-        nextEl.scrollTop = nextEl.scrollHeight - prevHeight + nextEl.scrollTop;
-      });
-    } catch {
-      setError(t("dashboard.fileNotFound"));
-    } finally {
-      setLoadingOlder(false);
-    }
-  }, [ctx, name, loadingOlder, loadedCount, latestCount, filters]);
+  const loadOlder = () => {
+    if (loading) return;
+    previousHeight.current = listRef.current?.scrollHeight ?? 0;
+    setLoadedCount(count => count + latestCount);
+  };
 
   const addImages = (files: FileList | null, editing = false) => {
     if (!files) return;
@@ -646,10 +616,15 @@ export default function TimelineWidget({
     setFilters((prev) => ({ ...prev, tags: `#${normalized}` }));
   };
 
-  const closeComposer = () => {
+  const hideComposer = () => {
     setAiPanelOpen(false);
-    setReplyTarget(null);
+    setWikiTarget(null);
     setComposerOpen(false);
+  };
+
+  const discardComposer = () => {
+    hideComposer();
+    setReplyTarget(null);
     setDraft("");
     clearImages(false);
     setError(null);
@@ -702,9 +677,7 @@ export default function TimelineWidget({
       // Re-read after saving attachments so intervening activity entries survive.
       await ctx.app.vault.process(file, current => appendPost(current, postBlock(post)));
       setOpenThreads(prev => new Set(prev).add(post.rootId));
-      setDraft("");
-      closeComposer();
-      await refresh();
+      discardComposer();
       if (hasAiMention(body)) await answerPost(post);
     } catch (err) {
       setError(err instanceof Error ? err.message : t("dashboard.timelinePostError"));
@@ -722,7 +695,6 @@ export default function TimelineWidget({
     try {
       const reply = await replyToTimelinePost(ctx.app.vault, ctx.plugin, name, baseDirectory, post);
       setOpenThreads(prev => new Set(prev).add(reply.rootId));
-      await refresh();
     } catch (err) {
       setError(`${t("dashboard.timelineAiError")} ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -769,7 +741,6 @@ export default function TimelineWidget({
         return next;
       });
       cancelEditing();
-      await refresh();
       if (askAi) await answerPost({ ...post, content: nextBody });
     } catch (err) {
       setError(err instanceof Error ? err.message : t("dashboard.timelinePostError"));
@@ -781,13 +752,11 @@ export default function TimelineWidget({
   const togglePin = async (post: TimelinePost) => {
     if (!ctx) return;
     await ctx.app.vault.process(post.sourceFile, current => setPostPinnedContent(current, post.sourceFile, post.id, !post.pinned) ?? current);
-    await refresh();
   };
 
   const deletePost = async (post: TimelinePost) => {
     if (!ctx || !(await new ConfirmModal(ctx.app, t("dashboard.timelineDeleteConfirm")).openAndWait())) return;
     await ctx.app.vault.process(post.sourceFile, current => deletePostContent(current, post.sourceFile, post.id) ?? current);
-    await refresh();
   };
 
   const [aiLookupActive, setAiLookupActive] = useState(() => isAiLookupActive(ctx?.plugin.settings.timelineAi));
@@ -897,7 +866,7 @@ export default function TimelineWidget({
       {aiPanelOpen && <TimelineAiPanel plugin={ctx.plugin} onChange={(settings) => setAiLookupActive(isAiLookupActive(settings))} />}
       <div className="dashboard-hub-db-timeline-composer-actions">
         <input ref={inputRef} type="file" accept="image/*" multiple onChange={(e) => addImages(e.target.files)} />
-        <button type="button" className="dashboard-hub-db-timeline-iconbtn" {...keepFocusProps} onClick={closeComposer} title={t("dashboard.cancel")}>
+        <button type="button" className="dashboard-hub-db-timeline-iconbtn" {...keepFocusProps} onClick={discardComposer} title={t("dashboard.cancel")}>
           <X size={14} />
         </button>
         <div className="dashboard-hub-db-timeline-composer-primary-actions">
@@ -926,7 +895,7 @@ export default function TimelineWidget({
     <div ref={rootRef} className="dashboard-hub-db-timeline">
       <div className="dashboard-hub-db-timeline-header">
         <div className="dashboard-hub-db-timeline-title">{name}</div>
-        {error && <div className="dashboard-hub-db-timeline-error">{error}</div>}
+        {(error || loadFailed) && <div className="dashboard-hub-db-timeline-error">{error || t("dashboard.fileNotFound")}</div>}
         <button type="button" className="dashboard-hub-db-timeline-iconbtn" onClick={() => setShowFilters((v) => !v)} title={t("dashboard.timelineFilterWord")}>
           <Search size={14} />
         </button>
@@ -958,8 +927,8 @@ export default function TimelineWidget({
 
       <div ref={listRef} className="dashboard-hub-db-timeline-list">
         {hasOlderPosts && (
-          <button type="button" className="dashboard-hub-db-timeline-load" disabled={loadingOlder} onClick={() => void loadOlder()}>
-            {loadingOlder ? <Loader2 size={13} className="is-spinning" /> : <ChevronUp size={13} />}
+          <button type="button" className="dashboard-hub-db-timeline-load" disabled={loading} onClick={loadOlder}>
+            {loading && previousHeight.current !== null ? <Loader2 size={13} className="is-spinning" /> : <ChevronUp size={13} />}
             {t("dashboard.timelineLoadOlder")}
           </button>
         )}
@@ -1131,8 +1100,8 @@ export default function TimelineWidget({
               type="button"
               className="dashboard-hub-db-timeline-composer-backdrop"
               {...keepFocusProps}
-              aria-label={t("dashboard.cancel")}
-              onClick={closeComposer}
+              aria-label={t("common.close")}
+              onClick={hideComposer}
             />
             {composer}
           </>,
@@ -1143,7 +1112,7 @@ export default function TimelineWidget({
       <div className="dashboard-hub-db-timeline-footer">
         <button type="button" className="dashboard-hub-db-timeline-new" onClick={() => setComposerOpen(true)} disabled={composerOpen}>
           <Plus size={13} />
-          {t("dashboard.timelineNew")}
+          {!composerOpen && (draft || images.length || replyTarget) ? t("dashboard.timelineResume") : t("dashboard.timelineNew")}
         </button>
       </div>
     </div>

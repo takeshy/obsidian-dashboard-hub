@@ -1,4 +1,5 @@
 import { App, Modal, Notice, Platform, Setting, setIcon } from "obsidian";
+import { EditConflict } from "../editConflict";
 import { t } from "src/i18n";
 import {
   type KanbanAttachment,
@@ -156,7 +157,7 @@ export class KanbanTaskModal extends Modal {
       this.close();
     } catch (error) {
       this.submitted = false;
-      new Notice(t("dashboard.kanbanNewCardError"));
+      new Notice(error instanceof EditConflict ? error.message : t("dashboard.kanbanNewCardError"));
       console.error("Kanban: failed to save task", error);
     }
   }
