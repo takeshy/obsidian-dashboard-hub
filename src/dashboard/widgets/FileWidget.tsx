@@ -1657,7 +1657,7 @@ export default function FileWidget({
               setSelectedQuote("");
               setSelectedAnchor(undefined);
             }}
-            onQuoteClick={jumpToQuote}
+            onQuoteClick={(quote, anchor) => void jumpToQuote(quote, anchor)}
             focusMemoId={memos ? focusMemoId : undefined}
           />
         )}

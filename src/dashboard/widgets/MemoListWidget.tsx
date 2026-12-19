@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, FileText, Loader2, Search } from "lucide-react";
 import { t } from "src/i18n";
 import type { WidgetContext } from "../types";
-import { listMemoFiles, searchMemoFiles, watchMemoFiles } from "../memo";
+import { listMemoFiles, searchMemoFiles, watchMemoFiles, type MemoCache } from "../memo";
 import FileWidget from "./FileWidget";
 
 const PAGE_SIZE = 20;
@@ -23,7 +23,7 @@ export default function MemoListWidget({ ctx }: { ctx?: WidgetContext }) {
   const base = ctx?.plugin.settings.baseDirectory;
   useEffect(() => {
     if (!app) return;
-    const cache = new WeakMap();
+    const cache: MemoCache = new WeakMap();
     let revision = 0;
     const refresh = () => {
       const request = ++revision;

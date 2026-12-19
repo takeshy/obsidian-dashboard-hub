@@ -636,7 +636,7 @@ class DashboardHubSettingTab extends PluginSettingTab {
       render: (setting) => {
         setting.setHeading();
         // The rows depend on the connected AI Hub, so they render imperatively after the heading.
-        const container = createDiv({ cls: "dashboard-hub-setting-rows" });
+        const container = createDiv();
         setting.settingEl.after(container);
         this.renderTimelineAi(container);
         return () => {
@@ -704,96 +704,12 @@ class DashboardHubSettingTab extends PluginSettingTab {
     }
   }
 
-  display(): void {
-    this.hide();
-    this.containerEl.empty();
-    new Setting(this.containerEl)
-      .setName("Base directory")
-      .setDesc("Root folder for dashboards and their bases, kanbans, memos, timelines, and cached data. Changing it does not move existing files.")
-      .addText((textInput) => {
-        textInput
-          .setPlaceholder(DASHBOARD_FOLDER)
-          .setValue(this.dashboardPlugin.settings.baseDirectory)
-          .onChange(async (value) => {
-            await this.dashboardPlugin.setBaseDirectory(value);
-          });
-      });
-
-    new Setting(this.containerEl)
-      .setName("Activity Timeline name")
-      .setDesc("Single Timeline that receives automatic memo, Kanban, and Calendar activity.")
-      .addText((textInput) => {
-        textInput
-          .setPlaceholder("Timeline")
-          .setValue(this.dashboardPlugin.settings.activityTimelineName)
-          .onChange(async (value) => {
-            await this.dashboardPlugin.setActivityTimelineName(value);
-          });
-      });
-
-    new Setting(this.containerEl).setName(t("settings.timelineAiHeading")).setHeading();
-    this.containerEl.createEl("p", { cls: "setting-item-description", text: t("settings.timelineAiDesc") });
-    this.renderTimelineAi(this.containerEl.createDiv());
-
-    new Setting(this.containerEl).setName(t("settings.blueskyHeading")).setHeading();
-    this.renderBluesky(this.containerEl.createDiv());
-  }
-
   hide(): void {
-    this.blueskyCheckCleanup?.();
-    this.blueskyCheckCleanup = null;
     if (this.integrationsRef) this.app.workspace.offref(this.integrationsRef);
     this.integrationsRef = null;
   }
 
   private integrationsRef: EventRef | null = null;
-
-  private blueskyCheckCleanup: (() => void) | null = null;
-
-  private renderBluesky(container: HTMLElement): void {
-    this.blueskyCheckCleanup?.();
-    this.blueskyCheckCleanup = null;
-    container.empty();
-    const plugin = this.dashboardPlugin;
-    const bluesky = plugin.settings.bluesky;
-    new Setting(container)
-      .setName(t("settings.blueskyEnabled"))
-      .setDesc(t("settings.blueskyDesc"))
-      .addToggle((toggle) => {
-        toggle.setValue(bluesky.enabled).onChange(async (value) => {
-          await plugin.setBluesky({ enabled: value });
-          this.renderBluesky(container);
-        });
-      });
-    if (!bluesky.enabled) return;
-    new Setting(container)
-      .setName(t("settings.blueskyHandle"))
-      .setDesc(t("settings.blueskyHandleDesc"))
-      .addText((textInput) => {
-        textInput
-          .setPlaceholder("alice.bsky.social")
-          .setValue(bluesky.handle)
-          .onChange(this.saveBlueskyHandle);
-      });
-    new Setting(container)
-      .setName(t("settings.blueskyAppPassword"))
-      .setDesc(blueskyAppPasswordDesc())
-      .addComponent((el) => new SecretComponent(this.app, el)
-        .setValue(bluesky.appPasswordSecret)
-        .onChange(async (value) => {
-          await plugin.setBluesky({ appPasswordSecret: value });
-        }));
-    new Setting(container)
-      .setName(t("settings.blueskyService"))
-      .setDesc(t("settings.blueskyServiceDesc"))
-      .addText((textInput) => {
-        textInput
-          .setPlaceholder(DEFAULT_BLUESKY_SERVICE)
-          .setValue(bluesky.service)
-          .onChange(this.saveBlueskyService);
-      });
-    this.blueskyCheckCleanup = renderBlueskyCheck(this.app, plugin, new Setting(container).setName(t("settings.blueskyVerify")), () => this.flushBlueskyFields());
-  }
 
   private renderTimelineAi(container: HTMLElement): void {
     const plugin = this.dashboardPlugin;

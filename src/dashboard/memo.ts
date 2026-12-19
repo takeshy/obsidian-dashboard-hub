@@ -278,7 +278,7 @@ export function watchMemoFiles(
   return () => refs.forEach(ref => vault.offref(ref));
 }
 
-type MemoCache = WeakMap<TAbstractFile, Promise<MemoFile>>;
+export type MemoCache = WeakMap<TAbstractFile, Promise<MemoFile>>;
 
 export async function listMemoFiles(app: App, baseDirectory = DASHBOARD_FOLDER, cache: MemoCache = new WeakMap()): Promise<Array<{ file: TFile; source: string; memos: DocumentMemo[] }>> {
   const prefix = `${memoFolder(baseDirectory)}/`;

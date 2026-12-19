@@ -33,6 +33,7 @@ export class AiGenerationModal extends Modal {
   }
 
   async onOpen(): Promise<void> {
+    this.containerEl.addClass("dashboard-hub-db-ai-modal-container");
     this.modalEl.addClass("dashboard-hub-db-ai-modal-host");
     this.contentEl.empty();
     this.contentEl.addClass("dashboard-hub-db-ai-modal");
@@ -196,6 +197,7 @@ export class AiGenerationModal extends Modal {
 
   onClose(): void {
     this.abort?.abort();
+    this.containerEl.removeClass("dashboard-hub-db-ai-modal-container");
     this.modalEl.removeClass("dashboard-hub-db-ai-modal-host");
     this.contentEl.empty();
   }

@@ -597,9 +597,11 @@
   --rotate: 0deg;
   transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
 }
-/* Keep fractional hit areas from overlapping the next run when dragging backwards. */
+/* Exclude the leading subpixel from hit testing on absolutely positioned
+   runs. This keeps a reverse drag from catching the next run without moving
+   the text or its selection highlight. */
 .dashboard-hub-db-pdf-text-layer span[role="presentation"] {
-  clip-path: inset(0);
+  clip: rect(0, auto, auto, 0.75px);
 }
 .dashboard-hub-db-pdf-text-layer[data-main-rotation="90"] {
   transform: rotate(90deg) translateY(-100%);
@@ -611,7 +613,7 @@
   transform: rotate(270deg) translateX(-100%);
 }
 .dashboard-hub-db-pdf-text-layer .markedContent {
-  display: contents;
+  position: static;
 }
 .dashboard-hub-db-pdf-text-layer span[role="img"] {
   cursor: default;
@@ -1578,7 +1580,7 @@
 }
 /* Timeline's mobile composer uses its own fixed layer (z-index 1000). Lift the
    complete Obsidian modal container above it so the AI dialog stays clickable. */
-.modal-container:has(.modal.dashboard-hub-db-ai-modal-host) {
+.modal-container.dashboard-hub-db-ai-modal-container {
   z-index: 1100;
 }
 .dashboard-hub-db-ai-modal {
@@ -3866,7 +3868,7 @@
 }
 
 /* Keep the header from crushing the title when the button appears. */
-.dashboard-hub-db-secret-dialog-title:has(.dashboard-hub-keyboard-done) .dashboard-hub-db-secret-dialog-heading small {
+.is-mobile .dashboard-hub-db-secret-dialog:focus-within .dashboard-hub-db-secret-dialog-heading small {
   display: none;
 }
 
@@ -3945,21 +3947,16 @@
 /* Obsidian mobile keyboard padding                                      */
 /* ===================================================================== */
 
-/* When the on-screen keyboard opens, Obsidian mobile pads `.view-content`
-   at the bottom by roughly the keyboard height so a focused field near the
-   bottom of a scrolling note stays visible. Measured on an iPhone: the view
-   was 433px tall with 308px of that padding, leaving our grid's scroll area
-   56px of the 632px it needed — the widget list simply had nowhere to render,
-   which is why focusing a widget's search field made everything below it
-   vanish and blurring brought it back.
-
-   This view does not need that padding: its own scroll containers handle
-   scrolling, and every text form it opens is a top-anchored modal (see the
-   mobile modal convention at the top of this file). `!important` is required
-   because Obsidian sets the padding inline. */
-.is-mobile .workspace-leaf-content[data-type="hub-dashboard-view"] .view-content,
-.is-mobile .workspace-leaf-content[data-type="dashboard-hub-kanban-view"] .view-content {
-  padding-bottom: 0 !important;
+/* Obsidian adds inline bottom padding to the view when the keyboard opens.
+   Fill the padding box so the dashboard and Kanban keep their own scroll areas. */
+.is-mobile .view-content.dashboard-hub-dashboard-container {
+  position: relative;
+}
+.is-mobile .dashboard-hub-dashboard-container > .dashboard-hub-db-root,
+.is-mobile .dashboard-hub-dashboard-container > .dashboard-hub-kanban-view {
+  position: absolute;
+  inset: 0;
+  height: auto;
 }
 .dashboard-hub-db-base-section {
   display: flex;
@@ -4207,9 +4204,6 @@
 }
 .dashboard-hub-setting-indent {
   padding-left: 16px;
-}
-.dashboard-hub-setting-rows {
-  display: contents;
 }
 .is-mobile .dashboard-hub-db-timeline-composer.is-mobile-modal .dashboard-hub-db-timeline-iconbtn.is-active {
   color: var(--interactive-accent);

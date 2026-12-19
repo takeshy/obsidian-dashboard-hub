@@ -116,7 +116,7 @@ export class PdfTextLayout {
 }
 
 export function createTextMeasure(doc: Document): Measure {
-  const ctx = doc.createElement("canvas").getContext("2d");
+  const ctx = doc.createDocumentFragment().createEl("canvas").getContext("2d");
   const cache = new Map<string, number>();
   return (family, char) => {
     if (!ctx) return 0;
