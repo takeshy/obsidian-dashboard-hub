@@ -9,6 +9,7 @@ import {
 import { loadPdfJs, TFile } from "obsidian";
 import { openPdfRangeSource, PDF_CHUNK_SIZE, type PdfRangeTransportConstructor } from "./pdfRangeSource";
 import { PdfPageLayout } from "./pdfPageLayout";
+import { createTextMeasure, PdfTextLayout, type PdfTextContent } from "./pdfTextLayout";
 import type { WidgetContext } from "../types";
 
 export interface PdfQuoteAnchor {
@@ -51,6 +52,8 @@ interface PdfViewport {
   width: number;
   height: number;
   scale: number;
+  userUnit?: number;
+  rotation?: number;
 }
 
 interface PdfRenderTask {
@@ -61,8 +64,8 @@ interface PdfRenderTask {
 interface PdfPageProxy {
   cleanup: () => void;
   getViewport: (options: { scale: number }) => PdfViewport;
-  streamTextContent: (options: { includeMarkedContent: boolean }) => unknown;
-  getTextContent: (options: { includeMarkedContent: boolean }) => Promise<{ items: Array<{ str?: string }> }>;
+  streamTextContent: (options: { includeMarkedContent: boolean; includeChars: boolean }) => ReadableStream<PdfTextContent>;
+  getTextContent: (options: { includeMarkedContent: boolean; includeChars?: boolean }) => Promise<PdfTextContent>;
   render: (options: {
     canvas: HTMLCanvasElement;
     canvasContext: CanvasRenderingContext2D;
@@ -162,31 +165,34 @@ async function renderTextLayer(
   viewport: PdfViewport,
 ) {
   slot.textTask?.cancel?.();
-  slot.textLayer.replaceChildren();
-  slot.textLayer.style.setProperty("--scale-factor", String(viewport.scale));
-  slot.textLayer.style.setProperty("--total-scale-factor", String(viewport.scale));
-
-  const TextLayer = pdfjs.TextLayer;
-  if (TextLayer) {
-    const task = new TextLayer({
-      textContentSource: page.streamTextContent({ includeMarkedContent: true }),
-      container: slot.textLayer,
-      viewport,
-    });
+  const layer = slot.textLayer;
+  layer.replaceChildren();
+  const scale = viewport.scale * (viewport.userUnit ?? 1);
+  layer.style.setProperty("--scale-factor", String(viewport.scale));
+  layer.style.setProperty("--total-scale-factor", String(scale));
+  const sideways = (viewport.rotation ?? 0) % 180 !== 0;
+  const width = sideways ? viewport.height : viewport.width;
+  const layout = new PdfTextLayout(createTextMeasure(layer.ownerDocument));
+  const options = { includeMarkedContent: true, includeChars: true };
+  if (pdfjs.TextLayer) {
+    const source = page.streamTextContent(options).pipeThrough(new TransformStream({
+      transform(chunk, controller) { controller.enqueue(layout.align(chunk)); },
+    }));
+    const task = new pdfjs.TextLayer({ textContentSource: source, container: layer, viewport });
     slot.textTask = task;
     await task.render();
-    return;
+  } else {
+    if (!pdfjs.renderTextLayer) throw new Error("PDF.js text-layer API is unavailable");
+    const content = await page.getTextContent(options);
+    if (!layer.isConnected) return;
+    const task = pdfjs.renderTextLayer({ textContentSource: layout.align(content), container: layer, viewport });
+    slot.textTask = task;
+    if (task.promise) await task.promise;
   }
-
-  const legacyRender = pdfjs.renderTextLayer;
-  if (!legacyRender) throw new Error("PDF.js text-layer API is unavailable");
-  const task = legacyRender({
-    textContentSource: await page.getTextContent({ includeMarkedContent: true }),
-    container: slot.textLayer,
-    viewport,
-  });
-  slot.textTask = task;
-  if (task.promise) await task.promise;
+  if (!layer.isConnected) return;
+  layer.style.width = `${width}px`;
+  layer.style.height = `${sideways ? viewport.width : viewport.height}px`;
+  layout.fit(layer, width / scale, sideways);
 }
 // The pages container has 12px padding. FileWidget saves a point 8px below its top.
 const PDF_PADDING = 12;
@@ -325,7 +331,7 @@ const PdfFileViewer = forwardRef<PdfFileViewerHandle, {
             canvas: slot.canvas,
             canvasContext: context,
             viewport,
-            transform: dpr === 1 ? undefined : [dpr, 0, 0, dpr, 0, 0],
+            transform: [slot.canvas.width / viewport.width, 0, 0, slot.canvas.height / viewport.height, 0, 0],
           });
           await slot.renderTask.promise;
           if (slots.get(number) !== slot) return;
@@ -419,7 +425,7 @@ const PdfFileViewer = forwardRef<PdfFileViewerHandle, {
                 if (disposed || request !== navigation) return false;
                 const content = await page.getTextContent({ includeMarkedContent: false });
                 if (!slots.has(i)) page.cleanup();
-                if (content.items.map(item => item.str ?? "").join("").replace(/\s/g, "").includes(needle)) {
+                if (content.items.map(item => "str" in item ? item.str : "").join("").replace(/\s/g, "").includes(needle)) {
                   number = i;
                   break;
                 }

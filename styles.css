@@ -597,8 +597,21 @@
   --rotate: 0deg;
   transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
 }
+/* Keep fractional hit areas from overlapping the next run when dragging backwards. */
+.dashboard-hub-db-pdf-text-layer span[role="presentation"] {
+  clip-path: inset(0);
+}
+.dashboard-hub-db-pdf-text-layer[data-main-rotation="90"] {
+  transform: rotate(90deg) translateY(-100%);
+}
+.dashboard-hub-db-pdf-text-layer[data-main-rotation="180"] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+.dashboard-hub-db-pdf-text-layer[data-main-rotation="270"] {
+  transform: rotate(270deg) translateX(-100%);
+}
 .dashboard-hub-db-pdf-text-layer .markedContent {
-  display: inline;
+  display: contents;
 }
 .dashboard-hub-db-pdf-text-layer span[role="img"] {
   cursor: default;
